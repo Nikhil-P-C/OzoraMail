@@ -1,63 +1,53 @@
 #include "ui/Painter.h"
 #include <cmath>
-#include <cstring>
 
 namespace om {
 
-static const char* facePath(Face f) {
-    switch (f) {
-        case Face::Regular:  return "Fonts/Inter-Regular.otf";
-        case Face::Medium:   return "Fonts/Inter-Medium.otf";
-        case Face::SemiBold: return "Fonts/Inter-SemiBold.otf";
-        default:             return "Fonts/MaterialIcons-Regular.ttf";
-    }
-}
+static const char* facePath(Face f) { return f == Face::Pixel ? "Fonts/Pixel Game.otf" : "Fonts/Inter-Regular.otf"; }
 
 Painter::~Painter() {
     for (auto& kv : m_text) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
-    for (auto& kv : m_rr) SDL_DestroyTexture(kv.second);
-    for (auto& kv : m_shadow) SDL_DestroyTexture(kv.second);
+    if (m_glow) SDL_DestroyTexture(m_glow);
 }
 
 void Painter::beginFrame(SDL_Renderer* r, float pxPerDp, int pw, int ph) {
+    if (r != m_r && m_r) {                                   // renderer replaced: every texture died with it
+        m_text.clear(); m_widths.clear(); m_glow = nullptr;
+    }
     m_r = r; ++m_frame; m_pw = pw; m_ph = ph;
-    if (std::fabs(pxPerDp - m_scale) > 0.001f) {          // density changed: every cached texture is the wrong size now
+    if (std::fabs(pxPerDp - m_scale) > 0.001f) {             // density changed: cached text is the wrong size now
         m_scale = pxPerDp;
         for (auto& kv : m_text) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
         m_text.clear(); m_widths.clear();
-        for (auto& kv : m_rr) SDL_DestroyTexture(kv.second);
-        m_rr.clear();
-        for (auto& kv : m_shadow) SDL_DestroyTexture(kv.second);
-        m_shadow.clear();
     }
     m_ox = m_oy = 0; m_offsets.clear(); m_clips.clear(); m_alphas.clear(); m_alpha = 1;
     SDL_SetRenderClipRect(m_r, nullptr);
     if ((m_frame & 63) == 0) trimTextCache();
 }
 
-// ---- clip / alpha --------------------------------------------------------------------------------------------------
+// ---- clip ---------------------------------------------------------------------------------------------------------
 void Painter::pushClip(Rect r) {
     Rect a = toAbs(r);
     if (!m_clips.empty()) a = intersect(a, m_clips.back());
     m_clips.push_back(a); applyClip();
 }
 void Painter::popClip() { if (!m_clips.empty()) m_clips.pop_back(); applyClip(); }
-Rect Painter::currentClip() const { return m_clips.empty() ? screen() : m_clips.back(); }
 void Painter::applyClip() {
     if (m_clips.empty()) { SDL_SetRenderClipRect(m_r, nullptr); return; }
     const Rect& c = m_clips.back();
     SDL_Rect px{(int)std::floor(c.x * m_scale + 0.001f), (int)std::floor(c.y * m_scale + 0.001f), (int)std::ceil(c.w * m_scale - 0.001f), (int)std::ceil(c.h * m_scale - 0.001f)};
-    if (px.w < 0) px.w = 0; if (px.h < 0) px.h = 0;
+    if (px.w < 0) px.w = 0;
+    if (px.h < 0) px.h = 0;
     SDL_SetRenderClipRect(m_r, &px);
 }
 
-// ---- shapes --------------------------------------------------------------------------------------------------------
+// ---- shapes -------------------------------------------------------------------------------------------------------
 static SDL_FColor fc(Color c) { return SDL_FColor{c.r / 255.0f, c.g / 255.0f, c.b / 255.0f, c.a / 255.0f}; }
 
 void Painter::fillRect(Rect r, Color c) {
     c = col(c); if (c.a == 0) return;
-    float x0 = std::round((r.x + m_ox) * m_scale), y0 = std::round((r.y + m_oy) * m_scale);
-    float x1 = std::round((r.x + r.w + m_ox) * m_scale), y1 = std::round((r.y + r.h + m_oy) * m_scale);
+    const float x0 = std::round((r.x + m_ox) * m_scale), y0 = std::round((r.y + m_oy) * m_scale);
+    const float x1 = std::round((r.x + r.w + m_ox) * m_scale), y1 = std::round((r.y + r.h + m_oy) * m_scale);
     if (x1 <= x0 || y1 <= y0) return;
     SDL_SetRenderDrawBlendMode(m_r, SDL_BLENDMODE_BLEND);
     SDL_SetRenderDrawColor(m_r, c.r, c.g, c.b, c.a);
@@ -65,127 +55,88 @@ void Painter::fillRect(Rect r, Color c) {
     SDL_RenderFillRect(m_r, &d);
 }
 
-SDL_Texture* Painter::rrTexture(int rpx) {
-    auto it = m_rr.find(rpx); if (it != m_rr.end()) return it->second;
-    const int S = rpx * 2 + 2;
-    SDL_Surface* s = SDL_CreateSurface(S, S, SDL_PIXELFORMAT_RGBA32);
-    Uint8* px = (Uint8*)s->pixels;
-    for (int y = 0; y < S; ++y) for (int x = 0; x < S; ++x) {
-        // distance from the pixel centre to the rounded-rect boundary (negative inside)
-        float cx = x + 0.5f, cy = y + 0.5f;
-        float qx = std::fabs(cx - S * 0.5f) - (S * 0.5f - rpx), qy = std::fabs(cy - S * 0.5f) - (S * 0.5f - rpx);
-        float ox = std::max(qx, 0.0f), oy = std::max(qy, 0.0f);
-        float d = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - rpx;
-        float a = clampf(0.5f - d, 0.0f, 1.0f);
-        Uint8* p = px + y * s->pitch + x * 4; p[0] = p[1] = p[2] = 255; p[3] = (Uint8)std::lround(a * 255);
-    }
-    SDL_Texture* t = SDL_CreateTextureFromSurface(m_r, s);
-    SDL_DestroySurface(s);
-    SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
-    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-    m_rr[rpx] = t; return t;
+void Painter::strokeRect(Rect r, Color c, float t) {
+    const float px = std::max(1.0f, std::round(t * m_scale)) / m_scale;       // at least one device pixel
+    fillRect(Rect{r.x, r.y, r.w, px}, c);
+    fillRect(Rect{r.x, r.y + r.h - px, r.w, px}, c);
+    fillRect(Rect{r.x, r.y + px, px, r.h - 2 * px}, c);
+    fillRect(Rect{r.x + r.w - px, r.y + px, px, r.h - 2 * px}, c);
 }
 
-SDL_Texture* Painter::shadowTexture(int rpx, int blur) {
-    const int key = rpx * 1000 + blur;
-    auto it = m_shadow.find(key); if (it != m_shadow.end()) return it->second;
-    const int C = rpx + blur, S = C * 2 + 2;
-    SDL_Surface* s = SDL_CreateSurface(S, S, SDL_PIXELFORMAT_RGBA32);
-    Uint8* px = (Uint8*)s->pixels;
-    for (int y = 0; y < S; ++y) for (int x = 0; x < S; ++x) {
-        float cx = x + 0.5f, cy = y + 0.5f, half = S * 0.5f - blur;     // the solid shape is inset by `blur`
-        float qx = std::fabs(cx - S * 0.5f) - (half - rpx), qy = std::fabs(cy - S * 0.5f) - (half - rpx);
-        float ox = std::max(qx, 0.0f), oy = std::max(qy, 0.0f);
-        float d = std::sqrt(ox * ox + oy * oy) + std::min(std::max(qx, qy), 0.0f) - rpx;
-        float a = 0.5f * std::erfc(d / (blur * 0.55f + 0.001f));
-        Uint8* p = px + y * s->pitch + x * 4; p[0] = p[1] = p[2] = 255; p[3] = (Uint8)std::lround(clampf(a, 0, 1) * 255);
-    }
-    SDL_Texture* t = SDL_CreateTextureFromSurface(m_r, s);
-    SDL_DestroySurface(s);
-    SDL_SetTextureScaleMode(t, SDL_SCALEMODE_LINEAR);
-    SDL_SetTextureBlendMode(t, SDL_BLENDMODE_BLEND);
-    m_shadow[key] = t; return t;
-}
-
-// draws a (w x h) pixel rectangle from a square 9-slice texture whose corners are `corner` px
-void Painter::drawNine(SDL_Texture* tex, int S, int corner, float x, float y, float w, float h, Color c) {
-    const float xs[4] = {x, x + corner, x + w - corner, x + w}, ys[4] = {y, y + corner, y + h - corner, y + h};
-    const float us[4] = {0, (float)corner / S, (float)(S - corner) / S, 1};
-    SDL_Vertex v[16]; int idx[54]; int n = 0;
-    SDL_FColor col4 = fc(c);
-    for (int j = 0; j < 4; ++j) for (int i = 0; i < 4; ++i) { v[j * 4 + i] = SDL_Vertex{{xs[i], ys[j]}, col4, {us[i], us[j]}}; }
-    for (int j = 0; j < 3; ++j) for (int i = 0; i < 3; ++i) {
-        int a = j * 4 + i, b = a + 1, d = a + 4, e = d + 1;
-        idx[n++] = a; idx[n++] = b; idx[n++] = d; idx[n++] = b; idx[n++] = e; idx[n++] = d;
-    }
-    SDL_RenderGeometry(m_r, tex, v, 16, idx, n);
-}
-
-void Painter::fillRR(Rect r, float radius, Color c) {
-    c = col(c); if (c.a == 0) return;
-    float x0 = std::round((r.x + m_ox) * m_scale), y0 = std::round((r.y + m_oy) * m_scale);
-    float x1 = std::round((r.x + r.w + m_ox) * m_scale), y1 = std::round((r.y + r.h + m_oy) * m_scale);
-    float w = x1 - x0, h = y1 - y0; if (w <= 0 || h <= 0) return;
-    int rp = (int)std::floor(std::min(radius * m_scale + 0.5f, std::min(w, h) * 0.5f));   // corner can never exceed half the (rounded) size
-    if (rp <= 0) {
-        SDL_SetRenderDrawBlendMode(m_r, SDL_BLENDMODE_BLEND); SDL_SetRenderDrawColor(m_r, c.r, c.g, c.b, c.a);
-        SDL_FRect d{x0, y0, w, h}; SDL_RenderFillRect(m_r, &d); return;
-    }
-    drawNine(rrTexture(rp), rp * 2 + 2, rp, x0, y0, w, h, c);
-}
-
-void Painter::strokeRR(Rect r, float radius, float thick, Color stroke, Color behind) {
-    fillRR(r, radius, stroke);
-    fillRR(inset(r, thick), std::max(0.0f, radius - thick), behind);
-}
-
-void Painter::shadow(Rect r, float radius, float elev, bool dark) {
-    if (elev <= 0) return;
-    const float blurDp = elev * 1.6f, oy = elev * 0.55f;
-    const int rp = (int)std::lround(radius * m_scale), bp = std::max(1, (int)std::lround(blurDp * m_scale));
-    float x0 = std::round((r.x - blurDp + m_ox) * m_scale), y0 = std::round((r.y - blurDp + oy + m_oy) * m_scale);
-    float w = std::round((r.w + blurDp * 2) * m_scale), h = std::round((r.h + blurDp * 2) * m_scale);
-    Color c = col(rgb(0, 0, 0, dark ? 150 : 56));
-    drawNine(shadowTexture(rp, bp), (rp + bp) * 2 + 2, rp + bp, x0, y0, w, h, c);
-}
-
-void Painter::line(float x1, float y1, float x2, float y2, float thick, Color c) {
-    c = col(c); float dx = x2 - x1, dy = y2 - y1, len = std::sqrt(dx * dx + dy * dy); if (len < 0.0001f) return;
-    float nx = -dy / len * thick * 0.5f * m_scale, ny = dx / len * thick * 0.5f * m_scale;
-    float ax = (x1 + m_ox) * m_scale, ay = (y1 + m_oy) * m_scale, bx = (x2 + m_ox) * m_scale, by = (y2 + m_oy) * m_scale;
-    SDL_FColor f = fc(c);
-    SDL_Vertex v[4] = {{{ax + nx, ay + ny}, f, {0, 0}}, {{ax - nx, ay - ny}, f, {0, 0}}, {{bx + nx, by + ny}, f, {0, 0}}, {{bx - nx, by - ny}, f, {0, 0}}};
-    int idx[6] = {0, 1, 2, 1, 3, 2};
+void Painter::quad(const SDL_FPoint& a, const SDL_FPoint& b, const SDL_FPoint& c, const SDL_FPoint& d, SDL_FColor ca, SDL_FColor cb, SDL_FColor cc, SDL_FColor cd) {
+    const SDL_Vertex v[4] = {{a, ca, {0, 0}}, {b, cb, {0, 0}}, {c, cc, {0, 0}}, {d, cd, {0, 0}}};
+    const int idx[6] = {0, 1, 2, 0, 2, 3};
+    SDL_SetRenderDrawBlendMode(m_r, SDL_BLENDMODE_BLEND);
     SDL_RenderGeometry(m_r, nullptr, v, 4, idx, 6);
 }
 
-void Painter::arc(float cx, float cy, float radius, float thick, float a0, float a1, Color c) {
-    const int seg = std::max(6, (int)(std::fabs(a1 - a0) / 0.18f));
-    float px = cx + std::cos(a0) * radius, py = cy + std::sin(a0) * radius;
-    for (int i = 1; i <= seg; ++i) {
-        float a = a0 + (a1 - a0) * i / seg, x = cx + std::cos(a) * radius, y = cy + std::sin(a) * radius;
-        line(px, py, x, y, thick, c); px = x; py = y;
+
+void Painter::hfade(Rect r, Color l, Color rr) {
+    l = col(l); rr = col(rr);
+    const float x0 = (r.x + m_ox) * m_scale, y0 = (r.y + m_oy) * m_scale, x1 = (r.x + r.w + m_ox) * m_scale, y1 = (r.y + r.h + m_oy) * m_scale;
+    quad({x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}, fc(l), fc(rr), fc(rr), fc(l));
+}
+void Painter::vfade(Rect r, Color t, Color b) {
+    t = col(t); b = col(b);
+    const float x0 = (r.x + m_ox) * m_scale, y0 = (r.y + m_oy) * m_scale, x1 = (r.x + r.w + m_ox) * m_scale, y1 = (r.y + r.h + m_oy) * m_scale;
+    quad({x0, y0}, {x1, y0}, {x1, y1}, {x0, y1}, fc(t), fc(t), fc(b), fc(b));
+}
+
+void Painter::line(float x1, float y1, float x2, float y2, float thick, Color c) {
+    c = col(c); if (c.a == 0) return;
+    const float ax = (x1 + m_ox) * m_scale, ay = (y1 + m_oy) * m_scale, bx = (x2 + m_ox) * m_scale, by = (y2 + m_oy) * m_scale;
+    float dx = bx - ax, dy = by - ay; const float len = std::sqrt(dx * dx + dy * dy); if (len < 0.01f) return;
+    const float h = std::max(1.0f, thick * m_scale) * 0.5f, nx = -dy / len * h, ny = dx / len * h;
+    const SDL_FColor f = fc(c);
+    quad({ax + nx, ay + ny}, {bx + nx, by + ny}, {bx - nx, by - ny}, {ax - nx, ay - ny}, f, f, f, f);
+}
+
+void Painter::diamond(float cx, float cy, float h, Color c, bool filled) {
+    if (filled) {
+        c = col(c); if (c.a == 0) return;
+        const float x = (cx + m_ox) * m_scale, y = (cy + m_oy) * m_scale, r = h * m_scale; const SDL_FColor f = fc(c);
+        quad({x, y - r}, {x + r, y}, {x, y + r}, {x - r, y}, f, f, f, f);
+    } else {
+        line(cx, cy - h, cx + h, cy, 1, c); line(cx + h, cy, cx, cy + h, 1, c);
+        line(cx, cy + h, cx - h, cy, 1, c); line(cx - h, cy, cx, cy - h, 1, c);
     }
 }
 
-void Painter::triangle(float x1, float y1, float x2, float y2, float x3, float y3, Color c) {
-    c = col(c); SDL_FColor f = fc(c);
-    SDL_Vertex v[3] = {{{(x1 + m_ox) * m_scale, (y1 + m_oy) * m_scale}, f, {0, 0}}, {{(x2 + m_ox) * m_scale, (y2 + m_oy) * m_scale}, f, {0, 0}},
-                       {{(x3 + m_ox) * m_scale, (y3 + m_oy) * m_scale}, f, {0, 0}}};
-    SDL_RenderGeometry(m_r, nullptr, v, 3, nullptr, 0);
+SDL_Texture* Painter::glowTexture() {
+    if (m_glow) return m_glow;
+    const int S = 128;
+    SDL_Surface* s = SDL_CreateSurface(S, S, SDL_PIXELFORMAT_RGBA32);
+    Uint8* px = (Uint8*)s->pixels;
+    for (int y = 0; y < S; ++y) for (int x = 0; x < S; ++x) {
+        const float dx = (x + 0.5f) / S * 2 - 1, dy = (y + 0.5f) / S * 2 - 1;     // CSS radial-gradient(closest-side, c, transparent): linear falloff
+        const float a = clampf(1.0f - std::sqrt(dx * dx + dy * dy), 0, 1);
+        Uint8* p = px + y * s->pitch + x * 4; p[0] = p[1] = p[2] = 255; p[3] = (Uint8)std::lround(a * 255);
+    }
+    m_glow = SDL_CreateTextureFromSurface(m_r, s); SDL_DestroySurface(s);
+    if (m_glow) { SDL_SetTextureScaleMode(m_glow, SDL_SCALEMODE_LINEAR); SDL_SetTextureBlendMode(m_glow, SDL_BLENDMODE_BLEND); }
+    return m_glow;
 }
 
-// ---- text ----------------------------------------------------------------------------------------------------------
+void Painter::glow(Rect box, Color core, float alpha) {
+    SDL_Texture* t = glowTexture(); if (!t) return;
+    const float a = clampf(alpha * m_alpha, 0, 1); if (a <= 0.002f) return;
+    SDL_FRect d{(box.x + m_ox) * m_scale, (box.y + m_oy) * m_scale, box.w * m_scale, box.h * m_scale};
+    SDL_SetTextureColorMod(t, core.r, core.g, core.b); SDL_SetTextureAlphaMod(t, (Uint8)std::lround(a * 255));
+    SDL_RenderTexture(m_r, t, nullptr, &d);
+}
+
+// ---- text ---------------------------------------------------------------------------------------------------------
 TTF_Font* Painter::fontFor(Font f) {
     const int px = std::max(6, (int)std::lround(f.size * m_scale));
     TTF_Font* t = m_assets.font(facePath(f.face), (float)px);
     if (t && !m_prepared[t]) {
         m_prepared[t] = true;
-        TTF_SetFontHinting(t, TTF_HINTING_LIGHT);
+        TTF_SetFontHinting(t, f.face == Face::Pixel ? TTF_HINTING_NORMAL : TTF_HINTING_LIGHT);
+        if (f.face == Face::Pixel)                           // glyphs the pixel font lacks (accents, symbols) come from the body face
+            if (TTF_Font* body = m_assets.font(facePath(Face::Body), (float)px)) TTF_AddFallbackFont(t, body);
 #ifdef __ANDROID__
-        // best-effort system fallbacks so emoji / CJK in real mail render instead of showing boxes
         static const char* fb[] = {"/system/fonts/NotoColorEmoji.ttf", "/system/fonts/NotoSansCJK-Regular.ttc", "/system/fonts/DroidSansFallback.ttf"};
-        if (f.face != Face::Icons) for (const char* p : fb) {
+        for (const char* p : fb) {
             SDL_PathInfo info; if (!SDL_GetPathInfo(p, &info)) continue;
             if (TTF_Font* ff = m_assets.font(p, (float)px)) TTF_AddFallbackFont(t, ff);
         }
@@ -219,15 +170,13 @@ Painter::TexEntry* Painter::textTexture(const std::string& s, Font f) {
     if (!e.tex) return nullptr;
     SDL_SetTextureScaleMode(e.tex, SDL_SCALEMODE_LINEAR);
     SDL_SetTextureBlendMode(e.tex, SDL_BLENDMODE_BLEND);
-    auto res = m_text.emplace(k, e);
-    return &res.first->second;
+    return &m_text.emplace(k, e).first->second;
 }
 
 void Painter::trimTextCache() {
     if (m_text.size() < 500) return;
-    for (auto it = m_text.begin(); it != m_text.end();) {
+    for (auto it = m_text.begin(); it != m_text.end();)
         if (it->second.used + 120 < m_frame) { SDL_DestroyTexture(it->second.tex); it = m_text.erase(it); } else ++it;
-    }
 }
 
 std::string Painter::ellipsize(const std::string& s, Font f, float maxW) {
@@ -237,7 +186,7 @@ std::string Painter::ellipsize(const std::string& s, Font f, float maxW) {
     for (size_t i = 0; i < s.size(); i = utf8Next(s, i)) ends.push_back(utf8Next(s, i));
     int lo = 0, hi = (int)ends.size();                       // lo = number of characters known to fit
     while (lo < hi) {
-        int mid = (lo + hi + 1) / 2;
+        const int mid = (lo + hi + 1) / 2;
         if (textWidth(s.substr(0, ends[mid - 1]), f) + ell <= maxW) lo = mid; else hi = mid - 1;
     }
     std::string out = lo > 0 ? s.substr(0, ends[lo - 1]) : "";
@@ -248,7 +197,7 @@ std::string Painter::ellipsize(const std::string& s, Font f, float maxW) {
 float Painter::text(float x, float y, const std::string& s, Font f, Color c, float maxW) {
     if (s.empty()) return 0;
     c = col(c); if (c.a == 0) return 0;
-    std::string shown = maxW > 0 ? ellipsize(s, f, maxW) : s;
+    const std::string shown = maxW > 0 ? ellipsize(s, f, maxW) : s;
     TexEntry* e = textTexture(shown, f); if (!e) return 0;
     SDL_FRect d{std::round((x + m_ox) * m_scale), std::round((y + m_oy) * m_scale), (float)e->w, (float)e->h};
     SDL_SetTextureColorMod(e->tex, c.r, c.g, c.b); SDL_SetTextureAlphaMod(e->tex, c.a);
@@ -256,19 +205,37 @@ float Painter::text(float x, float y, const std::string& s, Font f, Color c, flo
     return e->w / m_scale;
 }
 float Painter::textRight(float xr, float y, const std::string& s, Font f, Color c, float maxW) {
-    std::string shown = maxW > 0 ? ellipsize(s, f, maxW) : s; float w = textWidth(shown, f); text(xr - w, y, shown, f, c); return w;
+    const std::string shown = maxW > 0 ? ellipsize(s, f, maxW) : s; const float w = textWidth(shown, f); text(xr - w, y, shown, f, c); return w;
 }
 float Painter::textCenter(float cx, float y, const std::string& s, Font f, Color c, float maxW) {
-    std::string shown = maxW > 0 ? ellipsize(s, f, maxW) : s; float w = textWidth(shown, f); text(cx - w / 2, y, shown, f, c); return w;
+    const std::string shown = maxW > 0 ? ellipsize(s, f, maxW) : s; const float w = textWidth(shown, f); text(cx - w / 2, y, shown, f, c); return w;
 }
 
-void Painter::icon(uint32_t cp, float cx, float cy, float size, Color c) {
-    const std::string g = utf8Encode(cp); Font f{Face::Icons, size};
-    TexEntry* e = textTexture(g, f); if (!e) return;
-    c = col(c); if (c.a == 0) return;
-    SDL_FRect d{std::round((cx + m_ox) * m_scale - e->w * 0.5f), std::round((cy + m_oy) * m_scale - e->h * 0.5f), (float)e->w, (float)e->h};
-    SDL_SetTextureColorMod(e->tex, c.r, c.g, c.b); SDL_SetTextureAlphaMod(e->tex, c.a);
-    SDL_RenderTexture(m_r, e->tex, nullptr, &d);
+float Painter::spacedWidth(const std::string& s, Font f, float em) {
+    float w = 0; size_t n = 0;
+    for (size_t i = 0; i < s.size(); i = utf8Next(s, i), ++n) w += textWidth(s.substr(i, utf8Next(s, i) - i), f);
+    return n ? w + (n - 1) * em * f.size : 0;
+}
+float Painter::spaced(float x, float y, const std::string& s, Font f, Color c, float em) {
+    const float gap = em * f.size; float cx = x;
+    for (size_t i = 0; i < s.size(); i = utf8Next(s, i)) {
+        const std::string g = s.substr(i, utf8Next(s, i) - i);
+        if (g != " ") text(cx, y, g, f, c);
+        cx += textWidth(g, f) + gap;
+    }
+    return cx - x - (s.empty() ? 0 : gap);
+}
+float Painter::spacedCenter(float cx, float y, const std::string& s, Font f, Color c, float em) {
+    const float w = spacedWidth(s, f, em); spaced(cx - w / 2, y, s, f, c, em); return w;
+}
+
+float Painter::shadowText(float x, float y, const std::string& s, Font f, Color c, float maxW) {
+    text(x + 2, y + 3, s, f, Color{0, 0, 0, 190}, maxW);
+    return text(x, y, s, f, c, maxW);
+}
+float Painter::shadowSpaced(float x, float y, const std::string& s, Font f, Color c, float em) {
+    spaced(x + 2, y + 3, s, f, Color{0, 0, 0, 190}, em);
+    return spaced(x, y, s, f, c, em);
 }
 
 std::vector<std::string> Painter::wrap(const std::string& s, Font f, float maxW, int maxLines) {
@@ -282,7 +249,7 @@ std::vector<std::string> Painter::wrap(const std::string& s, Font f, float maxW,
             if (t) { int mw = 0; size_t ml = 0; TTF_MeasureString(t, rest.c_str(), rest.size(), maxPx, &mw, &ml); fit = ml; }
             if (fit >= rest.size()) { out.push_back(rest); break; }
             size_t cut = fit;
-            size_t sp = rest.rfind(' ', fit);                   // prefer breaking at a space
+            const size_t sp = rest.rfind(' ', fit);              // prefer breaking at a space
             if (sp != std::string::npos && sp > 0) cut = sp;
             else if (cut == 0) cut = utf8Next(rest, 0);
             std::string line = rest.substr(0, cut);
@@ -308,7 +275,7 @@ size_t Painter::caretIndexAt(const std::string& s, Font f, float xOffset) {
     if (xOffset <= 0 || s.empty()) return 0;
     size_t best = s.size(); float prev = 0;
     for (size_t i = 0; i < s.size();) {
-        size_t n = utf8Next(s, i); float w = textWidth(s.substr(0, n), f);
+        const size_t n = utf8Next(s, i); const float w = textWidth(s.substr(0, n), f);
         if (xOffset < (prev + w) * 0.5f) { best = i; break; }
         if (xOffset < w) { best = n; break; }
         prev = w; i = n; best = s.size();

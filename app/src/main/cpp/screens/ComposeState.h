@@ -1,40 +1,42 @@
-// screens/ComposeState.h - compose / reply / forward. Full screen on phones, floating panel on wide screens.
+// screens/ComposeState.h - write a message: FROM (personal address or a group address), TO, CC, SUBJECT, body.
 #pragma once
-#include "screens/Overlays.h"
+#include "screens/Screen.h"
+#include "ui/TextEdit.h"
 
 namespace om {
 
-class ComposeState : public fw::State {
+class ComposeState : public Screen {
 public:
-    ComposeState(MailApp& app, Draft init, bool focusBody);
-    void render(SDL_Renderer*) override;
-    void update(float dt) override;
-    bool handleEvents(SDL_Event& e) override;
+    ComposeState(MailApp& a, Draft init);
+    void onEnter() override;
+    void onExit() override;
+
+protected:
+    bool handle(SDL_Event& e) override;
+    void tick(float dt) override;
+    void draw(Painter& p) override;
 
 private:
-    enum : uint32_t { K_BACK = 130, K_SEND, K_ATTACH, K_MORE, K_FROM, K_CCTOG, K_CHIP, K_ROW, K_SUGGEST, K_ATTX, K_SCHED, K_FIELD, K_PANEL };
-    struct Recip { std::vector<Person> chips; TextEdit edit; };
-
-    void commit(Recip& r);
-    void commitAll() { commit(m_to); commit(m_cc); commit(m_bcc); }
-    float drawRecipRow(Rect area, float y, const char* label, Recip& r, uint32_t rowIdx);
-    Draft collect();
-    bool hasContent() const;
+    enum Field { F_TO, F_CC, F_SUBJECT, F_BODY, F_COUNT };
+    TextEdit& edit(int f) { return f == F_TO ? m_to : f == F_CC ? m_cc : f == F_SUBJECT ? m_subject : m_body; }
+    void focus(int f);
+    void cycleFrom();
     void send();
-    void closeSaving();
-    void discard();
-    void pickFile();
-    void pollFiles();
-    static bool validEmail(const std::string& s);
+    void leave();                              // back / DISCARD: confirm first when something was typed
+    bool dirty() const;
+    void refreshSuggestions();
+    std::string snapshot() const { return m_to.text() + "\x1f" + m_cc.text() + "\x1f" + m_subject.text() + "\x1f" + m_body.text(); }
+    void drawField(Painter& p, int f, const char* label, float x, float& y, float w);
 
-    MailApp& m_app; Gui m_gui; ScrollView m_scroll;
-    Draft m_init; Id m_draftId; Person m_from; bool m_isReply = false;
-    Recip m_to, m_cc, m_bcc; TextEdit m_subject, m_body;
-    bool m_showCc = false, m_focusBody; bool m_inited = false;
-    std::vector<Attachment> m_att; time::Epoch m_schedule = 0;
-    TextEdit* m_lastFocus = nullptr; Recip* m_activeRecip = nullptr;
-    std::vector<Person> m_suggest; Rect m_suggestRect{}; float m_bodyY = 0, m_in = 0; size_t m_lastCaret = (size_t)-1, m_lastLen = (size_t)-1;
-    std::string m_initialBody; bool m_closing = false;
+    Draft m_d;
+    bool m_isReply = false;
+    TextEdit m_to, m_cc, m_subject, m_body;
+    int m_focus = F_TO;
+    std::string m_initial;
+    std::vector<Person> m_suggest;
+    ScrollView m_scroll;
+    float m_confirm = 0;                       // > 0 while "discard?" is waiting for a second back
+    size_t m_caretKey = (size_t)-1;
 };
 
 } // namespace om

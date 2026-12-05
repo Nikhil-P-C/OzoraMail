@@ -1,11 +1,10 @@
-// ui/TextEdit.h - editable text for fields and the compose body: caret, selection, IME composition, clipboard, undo.
+// ui/TextEdit.h - editable text for the compose fields and body: caret, selection, IME composition, clipboard, undo.
 // Single-line (scrolls horizontally, Enter = submit) or multi-line (wraps, grows to its content height).
 #pragma once
 #include <functional>
 #include <string>
 #include <vector>
-#include "ui/Gui.h"
-#include "ui/Theme.h"
+#include "ui/Look.h"
 
 namespace om {
 
@@ -13,10 +12,9 @@ class TextEdit {
 public:
     bool multiline = false;
     std::string hint;
-    Font font = font::bodyL;
+    Font font = font::text;
     size_t maxLen = 20000;
     std::function<void()> onChange, onSubmit, onTab;
-    std::function<void()> onBackspaceEmpty;           // lets a chip field delete its last chip
 
     // ---- content ----
     const std::string& text() const { return m_text; }
@@ -35,7 +33,8 @@ public:
     // ---- input / drawing ----
     bool handleEvent(const SDL_Event& e);
     float contentHeight(Painter& p, float width);                       // multi-line: height needed at `width`
-    void draw(Painter& p, Gui& g, UiId id, Rect box, const Theme& th, Color textColor, bool requestFocus = false);
+    void draw(Painter& p, Rect box, const Look& look);
+    void click(float absX, float absY, bool doubleClick = false);      // place the caret from a pointer position (absolute dp)
     Rect caretRect() const { return m_caretRect; }                      // local to the box origin, from the last draw()
     float lastWidth() const { return m_lastW; }
 

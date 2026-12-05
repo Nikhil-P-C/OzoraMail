@@ -1,29 +1,29 @@
-// screens/ThreadState.h - full-screen conversation (phones). Also exports the toolbar shared with the wide-layout reading pane.
+// screens/ThreadState.h - read one conversation: subject, messages as bordered panels, and the actions
+// (REPLY, ARCHIVE / INBOX, SPAM / NOT SPAM).
 #pragma once
-#include "screens/ThreadView.h"
+#include "screens/Screen.h"
 
 namespace om {
 
-// Toolbar shared by ThreadState and the reading pane. Ids use kind K_TB.
-namespace threadbar {
-constexpr uint32_t K_TB = 120;
-void draw(MailApp& app, Gui& gui, Rect bar, const ThreadSummary& s, bool showBack, bool showNav);
-// Handles a toolbar click. `removed` runs after an action that takes the thread out of the current view; `nav(delta)` = newer/older.
-bool handle(MailApp& app, const UiEvent& e, const ThreadSummary& s, const Id& currentLabel, std::function<void()> removed, std::function<void()> back,
-            std::function<void(int)> nav);
-}
-
-class ThreadState : public fw::State {
+class ThreadState : public Screen {
 public:
-    ThreadState(MailApp& app, Id id, std::vector<Id> siblings);
-    void onEnter() override;
-    void render(SDL_Renderer*) override;
-    void update(float dt) override;
-    bool handleEvents(SDL_Event& e) override;
+    ThreadState(MailApp& a, Id threadId, Folder from);
+
+protected:
+    bool handle(SDL_Event& e) override;
+    void tick(float dt) override;
+    void draw(Painter& p) override;
+
 private:
-    void advance(int preferred);              // after archive/delete: next conversation or back to the list
-    void goTo(int delta);
-    MailApp& m_app; Gui m_gui; ThreadView m_view; std::vector<Id> m_sib; float m_in = 0; Id m_label = sys::INBOX;
+    void load();
+    void run(int action);                     // 0 reply, 1 first folder action, 2 second folder action
+
+    Id m_id; Folder m_from;
+    Thread m_thread; bool m_ok = false;
+    uint64_t m_rev = 0;
+    ScrollView m_scroll;
+    bool m_placed = false;                    // scrolled to the newest message once
+    float m_lastTop = 0, m_armLeft = 0;       // DELETE (Spam) needs a second press
 };
 
 } // namespace om

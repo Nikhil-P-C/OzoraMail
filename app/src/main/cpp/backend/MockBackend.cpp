@@ -1,317 +1,217 @@
 #include "backend/MockBackend.h"
-#include "backend/SearchQuery.h"
+#include <algorithm>
 
 namespace om {
 
-// ---- helpers ------------------------------------------------------------------------------------------------------
-static std::string snippetOf(const std::string& body) {
-    std::string out; bool space = true;
-    for (const std::string& line : split(body, '\n')) {
-        std::string t = trim(line);
-        if (t.empty() || t[0] == '>' || startsWith(t, "On ") && has(t, " wrote:")) { continue; }
-        for (char c : t) { if (c == ' ') { if (!space) out += ' '; space = true; } else { out += c; space = false; } }
-        if (!space) { out += ' '; space = true; }
-        if (out.size() > 140) break;
-    }
-    if (out.size() > 140) out.resize(140);
-    return trim(out);
-}
-static bool isSystemId(const Id& id) {
-    static const char* all[] = {"INBOX", "STARRED", "SNOOZED", "IMPORTANT", "SENT", "SCHEDULED", "OUTBOX", "DRAFT", "ALL", "SPAM", "TRASH"};
-    for (auto* a : all) if (id == a) return true;
-    return false;
-}
-
 MockBackend::MockBackend() {
-    m_accounts = {{"Aria Vale", "aria@ozora.mail", hex(0x6C5CE7)}, {"Aria (Studio)", "aria@moonlit.studio", hex(0x00A884)}};
+    m_groups = {{"studio", "STUDIO", "studio@ozora.team", 5}, {"support", "SUPPORT", "support@ozora.team", 3}};
     seed();
 }
 
-Thread* MockBackend::find(const Id& id) { for (auto& t : m_threads) if (t.s.id == id) return &t; return nullptr; }
-const Thread* MockBackend::find(const Id& id) const { for (auto& t : m_threads) if (t.s.id == id) return &t; return nullptr; }
+// ---- helpers -----------------------------------------------------------------------------------------------------
+Thread* MockBackend::find(const Id& id) { for (Thread& t : m_threads) if (t.s.id == id) return &t; return nullptr; }
+const Thread* MockBackend::find(const Id& id) const { for (const Thread& t : m_threads) if (t.s.id == id) return &t; return nullptr; }
+
+std::string MockBackend::addressOf(const Id& scope) const {
+    for (const Group& g : m_groups) if (g.id == scope) return g.address;
+    return m_acc.email;
+}
 
 void MockBackend::refresh(Thread& t) const {
     ThreadSummary& s = t.s;
-    s.count = (int)t.messages.size();
+    s.count = (int)t.messages.size(); s.unread = false; s.hasAttachment = false; s.senders.clear();
+    std::vector<std::string> seen;
+    const std::string mine = lower(addressOf(s.scope));
+    for (const Message& m : t.messages) {
+        if (m.unread) s.unread = true;
+        if (!m.attachments.empty()) s.hasAttachment = true;
+        const std::string who = lower(m.from.email) == mine || lower(m.from.email) == lower(m_acc.email) ? "me" : m.from.display().substr(0, m.from.display().find(' '));
+        if (std::find(seen.begin(), seen.end(), who) == seen.end()) { seen.push_back(who); s.senders += (s.senders.empty() ? "" : ", ") + who; }
+    }
     if (t.messages.empty()) return;
     const Message& last = t.messages.back();
-    s.subject = t.messages.front().subject;
-    s.snippet = snippetOf(last.body);
-    s.lastFrom = last.from;                         // avatar: newest sender that is not me (falls back to me)
-    for (auto it = t.messages.rbegin(); it != t.messages.rend(); ++it) if (!it->isDraft && it->from.email != m_accounts[m_account].email) { s.lastFrom = it->from; break; }
-    s.date = last.date;
-    s.unread = false; s.hasAttachment = false; s.hasDraft = false;
-    for (const Message& m : t.messages) { s.unread |= m.unread; s.hasAttachment |= !m.attachments.empty(); s.hasDraft |= m.isDraft; }
-    // "Priya, me, Daniel" - unique first names in order of appearance, newest conversation participants last
-    std::vector<std::string> names; const std::string meEmail = m_accounts[m_account].email;
-    for (const Message& m : t.messages) {
-        if (m.isDraft) continue;
-        std::string n = m.from.email == meEmail ? "me" : m.from.firstName();
-        if (std::find(names.begin(), names.end(), n) == names.end()) names.push_back(n);
-    }
-    if (s.hasDraft) names.push_back("Draft");
-    if (names.size() > 3) { names.erase(names.begin() + 1, names.end() - 2); names.insert(names.begin() + 1, ".."); }
-    s.senders.clear();
-    for (size_t i = 0; i < names.size(); ++i) { if (i) s.senders += (names[i] == ".." || names[i - 1] == "..") ? " " : ", "; s.senders += names[i]; }
-    if (s.senders.empty()) s.senders = "(no sender)";
-    s.userLabels.clear();
-    for (const Id& l : s.labels) if (!isSystemId(l)) s.userLabels.push_back(l);
-    if (s.hasDraft) s.labels.insert(sys::DRAFT); else s.labels.erase(sys::DRAFT);
-    if (s.snoozedUntil) s.labels.insert(sys::SNOOZED); else s.labels.erase(sys::SNOOZED);
-    if (s.starred) s.labels.insert(sys::STARRED); else s.labels.erase(sys::STARRED);
-    if (s.important) s.labels.insert(sys::IMPORTANT); else s.labels.erase(sys::IMPORTANT);
+    s.lastFrom = last.from; s.date = last.date;
+    std::string sn;                                            // first words of the body, newlines collapsed
+    for (char c : last.body) { if (c == '\n' || c == '\r') c = ' '; if (c == ' ' && !sn.empty() && sn.back() == ' ') continue; sn += c; if (sn.size() > 140) break; }
+    s.snippet = trim(sn);
 }
 
-bool MockBackend::inFolder(const Thread& t, const Id& label) const {
-    const auto& L = t.s.labels;
-    const bool trash = L.count(sys::TRASH), spam = L.count(sys::SPAM);
-    if (label == sys::TRASH) return trash;
-    if (label == sys::SPAM) return spam && !trash;
-    if (trash || spam) return false;
-    if (label == sys::INBOX) return L.count(sys::INBOX) && t.s.snoozedUntil == 0;
-    if (label == sys::STARRED) return t.s.starred;
-    if (label == sys::SNOOZED) return t.s.snoozedUntil > 0;
-    if (label == sys::IMPORTANT) return t.s.important;
-    if (label == sys::SENT) return L.count(sys::SENT) > 0;
-    if (label == sys::SCHEDULED) return t.s.scheduledAt > 0;
-    if (label == sys::OUTBOX) return L.count(sys::OUTBOX) > 0;
-    if (label == sys::DRAFT) return t.s.hasDraft;
-    if (label == sys::ALL) return true;
-    return L.count(label) > 0;
+Thread& MockBackend::add(const Id& scope, Folder f, const std::string& subject) {
+    m_threads.push_back(Thread{});
+    Thread& t = m_threads.back();
+    t.s.id = "T" + std::to_string(m_next++); t.s.scope = scope; t.s.folder = f; t.s.subject = subject;
+    return t;
 }
 
-// ---- reading ------------------------------------------------------------------------------------------------------
-std::vector<Label> MockBackend::labels() const {
-    std::vector<Label> out;
-    auto sysLabel = [&](const char* id, const char* name) {
-        Label l; l.id = id; l.name = name; l.system = true;
-        for (auto& t : m_threads) if (inFolder(t, id)) { ++l.total; if (t.s.unread) ++l.unread; }
-        if (l.id == sys::DRAFT) l.unread = l.total;
-        if (l.id == sys::SPAM || l.id == sys::TRASH || l.id == sys::SENT || l.id == sys::ALL || l.id == sys::SCHEDULED || l.id == sys::SNOOZED || l.id == sys::STARRED) l.unread = (l.id == sys::SPAM) ? l.unread : 0;
-        out.push_back(l);
-    };
-    sysLabel(sys::INBOX, "Inbox"); sysLabel(sys::STARRED, "Starred"); sysLabel(sys::SNOOZED, "Snoozed"); sysLabel(sys::IMPORTANT, "Important");
-    sysLabel(sys::SENT, "Sent"); sysLabel(sys::SCHEDULED, "Scheduled"); sysLabel(sys::OUTBOX, "Outbox"); sysLabel(sys::DRAFT, "Drafts");
-    sysLabel(sys::ALL, "All mail"); sysLabel(sys::SPAM, "Spam"); sysLabel(sys::TRASH, "Trash");
-    for (Label l : m_userLabels) {
-        for (auto& t : m_threads) if (inFolder(t, l.id)) { ++l.total; if (t.s.unread) ++l.unread; }
-        out.push_back(l);
-    }
-    return out;
-}
-Id MockBackend::createLabel(const std::string& name, Color c) {
-    Label l; l.id = "L_" + std::to_string(m_nextId++); l.name = name; l.color = c; m_userLabels.push_back(l); touch(); return l.id;
-}
-void MockBackend::renameLabel(const Id& id, const std::string& n) { for (auto& l : m_userLabels) if (l.id == id) l.name = n; touch(); }
-void MockBackend::setLabelColor(const Id& id, Color c) { for (auto& l : m_userLabels) if (l.id == id) l.color = c; touch(); }
-void MockBackend::setLabelVisible(const Id& id, bool v) { for (auto& l : m_userLabels) if (l.id == id) l.showInList = v; touch(); }
-void MockBackend::deleteLabel(const Id& id) {
-    m_userLabels.erase(std::remove_if(m_userLabels.begin(), m_userLabels.end(), [&](const Label& l) { return l.id == id; }), m_userLabels.end());
-    for (auto& t : m_threads) { t.s.labels.erase(id); refresh(t); }
-    touch();
-}
-std::vector<Person> MockBackend::suggestContacts(const std::string& prefix, int max) const {
-    std::vector<Person> out; std::string p = lower(prefix);
-    if (p.empty()) return out;
-    for (const Person& c : m_contacts) {
-        if (startsWith(lower(c.name), p) || startsWith(lower(c.email), p) || has(lower(c.name), " " + p)) { out.push_back(c); if ((int)out.size() >= max) break; }
-    }
-    return out;
+Message& MockBackend::msg(Thread& t, const Person& from, std::vector<Person> to, int minutesAgo, const std::string& body, bool unread) {
+    Message m; m.id = "M" + std::to_string(m_next++); m.from = from; m.to = std::move(to);
+    m.date = time::now() - (time::Epoch)minutesAgo * 60; m.body = body; m.unread = unread;
+    m.subject = t.messages.empty() ? t.s.subject : "Re: " + t.s.subject;
+    t.messages.push_back(m);
+    refresh(t);
+    return t.messages.back();
 }
 
-std::vector<ThreadSummary> MockBackend::listThreads(const ListRequest& req) const {
+// ---- reading -----------------------------------------------------------------------------------------------------
+std::vector<ThreadSummary> MockBackend::list(const Id& scope, Folder folder) const {
     std::vector<ThreadSummary> out;
-    const bool searching = !trim(req.query).empty();
-    SearchQuery q; if (searching) q = parseSearch(req.query);
-    const std::string meEmail = m_accounts[m_account].email;
-    for (const Thread& t : m_threads) {
-        if (searching) {
-            const bool trashed = t.s.labels.count(sys::TRASH) || t.s.labels.count(sys::SPAM);
-            if (trashed && !q.mentionsFolder()) continue;
-            if (!matchesSearch(t, q, time::now(), meEmail)) continue;
-        } else {
-            if (!inFolder(t, req.labelId)) continue;
-            if (req.labelId == sys::INBOX && req.category >= 0 && (int)t.s.category != req.category) continue;
-        }
-        out.push_back(t.s);
-        if ((int)out.size() >= req.limit && !searching) break;
-    }
-    const Id lab = req.labelId;
-    if (!searching && lab == sys::SNOOZED) std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.snoozedUntil < b.snoozedUntil; });
-    else if (!searching && lab == sys::SCHEDULED) std::sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.scheduledAt < b.scheduledAt; });
-    else std::stable_sort(out.begin(), out.end(), [](auto& a, auto& b) { return a.date > b.date; });
+    for (const Thread& t : m_threads) if (t.s.scope == scope && t.s.folder == folder) out.push_back(t.s);
+    std::sort(out.begin(), out.end(), [](const ThreadSummary& a, const ThreadSummary& b) { return a.date > b.date; });
     return out;
 }
-bool MockBackend::getThread(const Id& id, Thread& out) const { if (auto* t = find(id)) { out = *t; return true; } return false; }
-int MockBackend::unreadCount(const Id& labelId, int category) const {
-    int n = 0;
-    for (auto& t : m_threads) if (inFolder(t, labelId) && t.s.unread && (category < 0 || (int)t.s.category == category)) ++n;
-    return n;
+bool MockBackend::getThread(const Id& id, Thread& out) const { if (const Thread* t = find(id)) { out = *t; return true; } return false; }
+int MockBackend::unread(const Id& scope, Folder folder) const {
+    int n = 0; for (const Thread& t : m_threads) if (t.s.scope == scope && t.s.folder == folder && t.s.unread) ++n; return n;
+}
+std::vector<Person> MockBackend::suggest(const std::string& prefix, int max) const {
+    std::vector<Person> out; const std::string p = lower(prefix); if (p.empty()) return out;
+    for (const Person& c : m_contacts) if (has(lower(c.name), p) || startsWith(lower(c.email), p)) { out.push_back(c); if ((int)out.size() >= max) break; }
+    return out;
 }
 
-// ---- mutations ----------------------------------------------------------------------------------------------------
-void MockBackend::foreach(const Ids& ids, const std::function<void(Thread&)>& fn) {
-    for (const Id& id : ids) if (Thread* t = find(id)) { fn(*t); refresh(*t); }
-    touch();
+// ---- actions -----------------------------------------------------------------------------------------------------
+void MockBackend::move(const Ids& ids, Folder to) {
+    for (const Id& id : ids) if (Thread* t = find(id)) t->s.folder = to;
+    ++m_rev;
 }
-void MockBackend::archive(const Ids& ids) { foreach(ids, [](Thread& t) { t.s.labels.erase(sys::INBOX); }); }
-void MockBackend::moveToInbox(const Ids& ids) { foreach(ids, [](Thread& t) { t.s.labels.insert(sys::INBOX); t.s.labels.erase(sys::TRASH); t.s.labels.erase(sys::SPAM); t.s.snoozedUntil = 0; }); }
-void MockBackend::trash(const Ids& ids) { foreach(ids, [](Thread& t) { t.s.labels.insert(sys::TRASH); t.s.labels.erase(sys::INBOX); t.s.snoozedUntil = 0; }); }
+void MockBackend::archive(const Ids& ids) { move(ids, Folder::Archive); }
+void MockBackend::moveToInbox(const Ids& ids) { move(ids, Folder::Inbox); }
+void MockBackend::markSpam(const Ids& ids) { move(ids, Folder::Spam); }
 void MockBackend::deleteForever(const Ids& ids) {
-    for (const Id& id : ids) m_threads.erase(std::remove_if(m_threads.begin(), m_threads.end(), [&](const Thread& t) { return t.s.id == id; }), m_threads.end());
-    touch();
+    m_threads.erase(std::remove_if(m_threads.begin(), m_threads.end(), [&](const Thread& t) { return std::find(ids.begin(), ids.end(), t.s.id) != ids.end(); }), m_threads.end());
+    ++m_rev;
 }
-void MockBackend::markSpam(const Ids& ids) { foreach(ids, [](Thread& t) { t.s.labels.insert(sys::SPAM); t.s.labels.erase(sys::INBOX); }); }
-void MockBackend::notSpam(const Ids& ids) { foreach(ids, [](Thread& t) { t.s.labels.erase(sys::SPAM); t.s.labels.insert(sys::INBOX); }); }
-void MockBackend::setRead(const Ids& ids, bool r) { foreach(ids, [&](Thread& t) { for (auto& m : t.messages) m.unread = !r; }); }
-void MockBackend::setStarred(const Ids& ids, bool s) { foreach(ids, [&](Thread& t) { t.s.starred = s; for (auto& m : t.messages) if (!s) m.starred = false; if (s && !t.messages.empty()) t.messages.back().starred = true; }); }
-void MockBackend::setImportant(const Ids& ids, bool v) { foreach(ids, [&](Thread& t) { t.s.important = v; }); }
-void MockBackend::setMuted(const Ids& ids, bool v) { foreach(ids, [&](Thread& t) { t.s.muted = v; if (v) t.s.labels.erase(sys::INBOX); }); }
-void MockBackend::snooze(const Ids& ids, time::Epoch until) { foreach(ids, [&](Thread& t) { t.s.snoozedUntil = until; t.s.labels.erase(sys::INBOX); }); }
-void MockBackend::unsnooze(const Ids& ids) { foreach(ids, [](Thread& t) { t.s.snoozedUntil = 0; t.s.labels.insert(sys::INBOX); }); }
-void MockBackend::moveToLabel(const Ids& ids, const Id& l) { foreach(ids, [&](Thread& t) { t.s.labels.erase(sys::INBOX); t.s.labels.insert(l); }); }
-void MockBackend::applyLabels(const Ids& ids, const std::vector<Id>& add, const std::vector<Id>& rem) {
-    foreach(ids, [&](Thread& t) { for (auto& a : add) t.s.labels.insert(a); for (auto& r : rem) t.s.labels.erase(r); });
-}
-void MockBackend::setMessageStarred(const Id& tid, const Id& mid, bool s) {
-    if (Thread* t = find(tid)) { bool any = false; for (auto& m : t->messages) { if (m.id == mid) m.starred = s; any |= m.starred; } t->s.starred = any; refresh(*t); touch(); }
-}
-void MockBackend::setMessageRead(const Id& tid, const Id& mid, bool r) {
-    if (Thread* t = find(tid)) { for (auto& m : t->messages) if (m.id == mid) m.unread = !r; refresh(*t); touch(); }
-}
-void MockBackend::deleteMessage(const Id& tid, const Id& mid) {
-    if (Thread* t = find(tid)) {
-        t->messages.erase(std::remove_if(t->messages.begin(), t->messages.end(), [&](const Message& m) { return m.id == mid; }), t->messages.end());
-        if (t->messages.empty()) deleteForever({tid}); else { refresh(*t); touch(); }
-    }
-}
-void MockBackend::emptyFolder(const Id& l) {
-    m_threads.erase(std::remove_if(m_threads.begin(), m_threads.end(), [&](const Thread& t) { return t.s.labels.count(l) > 0; }), m_threads.end());
-    touch();
-}
-std::vector<ThreadFlags> MockBackend::snapshot(const Ids& ids) const {
-    std::vector<ThreadFlags> out;
-    for (const Id& id : ids) if (auto* t = find(id)) {
-        ThreadFlags f; f.id = id; f.labels = t->s.labels; f.unread = t->s.unread; f.starred = t->s.starred; f.important = t->s.important;
-        f.muted = t->s.muted; f.snoozedUntil = t->s.snoozedUntil; f.category = t->s.category; out.push_back(f);
-    }
-    return out;
-}
-void MockBackend::restore(const std::vector<ThreadFlags>& fl) {
-    for (const ThreadFlags& f : fl) if (Thread* t = find(f.id)) {
-        t->s.labels = f.labels; t->s.starred = f.starred; t->s.important = f.important; t->s.muted = f.muted; t->s.snoozedUntil = f.snoozedUntil;
-        for (auto& m : t->messages) m.unread = f.unread;
+void MockBackend::setRead(const Ids& ids, bool read) {
+    for (const Id& id : ids) {
+        Thread* t = find(id); if (!t || t->messages.empty()) continue;
+        if (read) for (Message& m : t->messages) m.unread = false;
+        else t->messages.back().unread = true;
         refresh(*t);
     }
-    touch();
+    ++m_rev;
+}
+std::vector<Folder> MockBackend::foldersOf(const Ids& ids) const {
+    std::vector<Folder> out; for (const Id& id : ids) { const Thread* t = find(id); out.push_back(t ? t->s.folder : Folder::Inbox); } return out;
+}
+void MockBackend::restoreFolders(const Ids& ids, const std::vector<Folder>& f) {
+    for (size_t i = 0; i < ids.size() && i < f.size(); ++i) if (Thread* t = find(ids[i])) t->s.folder = f[i];
+    ++m_rev;
 }
 
-// ---- compose ------------------------------------------------------------------------------------------------------
-Id MockBackend::saveDraft(const Draft& d) {
-    Draft x = d;
-    if (x.id.empty()) x.id = "D" + std::to_string(m_nextId++);
-    bool found = false;
-    for (auto& e : m_drafts) if (e.id == x.id) { e = x; found = true; }
-    if (!found) m_drafts.push_back(x);
-    // a draft shows up as a thread with a single draft message (or as a draft inside the thread being replied to)
-    Thread* t = x.threadId.empty() ? find("T" + x.id) : find(x.threadId);
-    if (!t) {
-        m_threads.push_back(Thread{}); t = &m_threads.back();
-        t->s.id = "T" + x.id; t->s.labels.insert(sys::DRAFT);
+// ---- composing ---------------------------------------------------------------------------------------------------
+void MockBackend::deliver(const Id& scope, const Person& from, const std::vector<Person>& to, const std::string& subject, const std::string& body) {
+    Thread& t = add(scope, Folder::Inbox, subject);
+    msg(t, from, to, 0, body, true);
+}
+
+Id MockBackend::send(const Draft& d) {
+    Person from = d.from;
+    if (from.email.empty()) from = d.scope == PERSONAL ? Person{m_acc.name, m_acc.email} : Person{m_acc.name, addressOf(d.scope)};
+    Id mid;
+    if (!d.replyToThread.empty() && find(d.replyToThread)) {
+        Thread* t = find(d.replyToThread);
+        Message& m = msg(*t, from, d.to, 0, d.body, false);
+        m.cc = d.cc; m.subject = d.subject; mid = m.id;
+    } else {
+        Thread& t = add(d.scope, Folder::Sent, d.subject);
+        Message& m = msg(t, from, d.to, 0, d.body, false);
+        m.cc = d.cc; mid = m.id;
     }
-    t->messages.erase(std::remove_if(t->messages.begin(), t->messages.end(), [&](const Message& m) { return m.id == x.id; }), t->messages.end());
-    Message m; m.id = x.id; m.from = x.from; m.to = x.to; m.cc = x.cc; m.bcc = x.bcc; m.isDraft = true;
-    m.subject = x.subject.empty() ? "(no subject)" : x.subject; m.body = x.body; m.attachments = x.attachments; m.date = time::now();
-    t->messages.push_back(m);
-    refresh(*t); touch();
-    return x.id;
-}
-void MockBackend::deleteDraft(const Id& id) {
-    m_drafts.erase(std::remove_if(m_drafts.begin(), m_drafts.end(), [&](const Draft& d) { return d.id == id; }), m_drafts.end());
-    for (size_t i = 0; i < m_threads.size(); ++i) {
-        Thread& t = m_threads[i];
-        auto before = t.messages.size();
-        t.messages.erase(std::remove_if(t.messages.begin(), t.messages.end(), [&](const Message& m) { return m.id == id; }), t.messages.end());
-        if (t.messages.size() != before) {
-            if (t.messages.empty()) { m_threads.erase(m_threads.begin() + i); break; }
-            refresh(t); break;
-        }
+    // Mail sent to one of our own addresses arrives in that mailbox (makes the demo feel alive, and tests Compose end to end).
+    std::vector<Person> all = d.to; all.insert(all.end(), d.cc.begin(), d.cc.end());
+    for (const Person& p : all) {
+        if (lower(p.email) == lower(m_acc.email) && d.scope != PERSONAL) deliver(PERSONAL, from, d.to, d.subject, d.body);
+        for (const Group& g : m_groups) if (lower(p.email) == lower(g.address) && g.id != d.scope) deliver(g.id, from, d.to, d.subject, d.body);
     }
-    touch();
-}
-bool MockBackend::getDraft(const Id& id, Draft& out) const { for (auto& d : m_drafts) if (d.id == id) { out = d; return true; } return false; }
-
-Id MockBackend::send(const Draft& d, time::Epoch sendAt) {
-    if (!d.id.empty()) deleteDraft(d.id);
-    Message m; m.id = "M" + std::to_string(m_nextId++); m.from = d.from.email.empty() ? me() : d.from;
-    m.to = d.to; m.cc = d.cc; m.bcc = d.bcc; m.subject = d.subject.empty() ? "(no subject)" : d.subject; m.body = d.body;
-    m.attachments = d.attachments; m.date = (sendAt > time::now()) ? sendAt : time::now();
-    Thread* t = d.threadId.empty() ? nullptr : find(d.threadId);
-    bool isNew = (t == nullptr);
-    if (!t) { m_threads.push_back(Thread{}); t = &m_threads.back(); t->s.id = "T" + std::to_string(m_nextId++); }
-    t->messages.push_back(m);
-    t->s.labels.insert(sys::SENT);
-    if (sendAt > time::now()) { t->s.scheduledAt = sendAt; t->s.labels.insert(sys::SCHEDULED); }
-    else { t->s.labels.insert(sys::OUTBOX); m_pending.push_back({m.id, t->s.id, (float)std::max(0, m_undoWindow), isNew}); }
-    refresh(*t); touch();
-    return m.id;
-}
-bool MockBackend::undoSend(const Id& mid) {
-    for (size_t i = 0; i < m_pending.size(); ++i) if (m_pending[i].msgId == mid) {
-        Pending p = m_pending[i]; m_pending.erase(m_pending.begin() + i);
-        if (Thread* t = find(p.threadId)) {
-            t->messages.erase(std::remove_if(t->messages.begin(), t->messages.end(), [&](const Message& m) { return m.id == mid; }), t->messages.end());
-            t->s.labels.erase(sys::OUTBOX);
-            if (t->messages.empty() || p.newThread) deleteForever({p.threadId}); else refresh(*t);
-        }
-        touch(); return true;
-    }
-    return false;
+    ++m_rev;
+    return mid;
 }
 
-void MockBackend::addRecentSearch(const std::string& q) {
-    std::string s = trim(q); if (s.empty()) return;
-    m_recent.erase(std::remove(m_recent.begin(), m_recent.end(), s), m_recent.end());
-    m_recent.insert(m_recent.begin(), s); if (m_recent.size() > 8) m_recent.pop_back();
-}
+// ---- demo data (all names, companies and addresses are fictional) ---------------------------------------------------
+void MockBackend::seed() {
+    const Person ME{m_acc.name, m_acc.email};
+    const Person priya{"Priya Nair", "priya.nair@moonlit.studio"}, daniel{"Daniel Okafor", "daniel@okafor.io"}, mei{"Mei Tanaka", "mei.tanaka@kumo.jp"},
+        mom{"Mum", "meera.vale@homemail.com"}, leo{"Leo Brandt", "leo@brandt-design.de"}, sofia{"Sofia Marquez", "sofia.m@northwind.co"},
+        orbit{"Orbit Bank", "alerts@orbitbank.com"}, lumen{"Lumen Travel", "bookings@lumentravel.com"}, stream{"StreamBox", "offers@streambox.tv"},
+        devhub{"DevHub", "noreply@devhub.io"}, ravi{"Ravi Shankar", "ravi@shankar.dev"}, hana{"Hana Ito", "hana.ito@kumo.jp"},
+        tomas{"Tomas Rivera", "tomas@rivera.co"}, nina{"Nina Fischer", "nina@pixelgilde.de"}, omar{"Omar Haddad", "omar@haddad.games"},
+        prize{"Prize Desk", "claim@lucky-prizes.xyz"}, pharma{"Rx Direct", "deals@rx-direct-24.top"}, crypto{"Coin Rocket", "vip@coinrocket.biz"};
+    const Person STUDIO{"Studio", "studio@ozora.team"}, SUPPORT{"Support", "support@ozora.team"};
+    m_contacts = {priya, daniel, mei, mom, leo, sofia, ravi, hana, tomas, nina, omar, STUDIO, SUPPORT};
 
-// ---- simulated time -----------------------------------------------------------------------------------------------
-void MockBackend::requestSync() { if (m_syncLeft <= 0) { m_syncLeft = 1.4f; touch(); } }
+    // ================================================================ PERSONAL / INBOX ================================
+    {   Thread& t = add(PERSONAL, Folder::Inbox, "Playtest feedback - level 7 is too hard");
+        msg(t, ME, {priya}, 60 * 30, "Hi Priya,\n\nDid you get a chance to run the new build with the testers? I want to lock the difficulty curve before Friday.\n\nThanks,\nAria");
+        msg(t, priya, {ME}, 60 * 5, "Hey Aria!\n\nYes - we ran 12 sessions yesterday. Summary:\n\n  * Levels 1-6: smooth, completion rate 94%\n  * Level 7: only 41% finish; most drop at the falling platforms\n  * Level 9: boss reads as unfair on the first phase\n\nThe full spreadsheet and heatmap are attached.\n\nPriya", true)
+            .attachments = {{"playtest-results-dec.xlsx", 184320}, {"level7-heatmap.png", 912384}}; refresh(t); }
+    {   Thread& t = add(PERSONAL, Folder::Inbox, "Lunch Saturday? New ramen place");
+        msg(t, mom, {ME}, 60 * 3, "Hello beta,\n\nYour father and I are going to try the new ramen place near the station on Saturday. Will you join us? We could go around 1.\n\nLove,\nMum", true); }
+    {   Thread& t = add(PERSONAL, Folder::Inbox, "Your flight to Kyoto - check-in opens soon");
+        msg(t, lumen, {ME}, 60 * 20, "Hi Aria,\n\nYour trip is almost here! Online check-in opens 24 hours before departure.\n\nBooking reference: KX7-PQ29\nOutbound: Thu, Dec 17 - Mumbai (BOM) 02:15 -> Osaka (KIX) 15:40\nReturn: Thu, Dec 24 - Osaka (KIX) 17:05 -> Mumbai (BOM) 23:10\n\nHave a great trip!", true)
+            .attachments = {{"e-ticket-KX7PQ29.pdf", 245760}}; }
+    {   Thread& t = add(PERSONAL, Folder::Inbox, "Re: Q4 roadmap draft");
+        msg(t, daniel, {ME, priya}, 60 * 52, "Team,\n\nHere is my first pass at the Q4 roadmap. Main themes:\n\n1. Ship the level editor beta\n2. Multiplayer prototype (two players, one level)\n3. Accessibility pass on all menus\n\nPlease add comments directly in the doc.\n\nDaniel");
+        msg(t, priya, {daniel, ME}, 60 * 40, "Looks good. I'd move accessibility earlier - it blocks the store listing.");
+        msg(t, ME, {daniel, priya}, 60 * 26, "Agree with Priya. I can take the menu audit if Daniel handles the audio captions.");
+        msg(t, daniel, {ME, priya}, 60 * 8, "Deal. I've updated the doc and moved accessibility to October. Marking this thread as resolved unless anyone objects.", true); }
+    {   Thread& t = add(PERSONAL, Folder::Inbox, "Portfolio review on Monday");
+        msg(t, sofia, {ME}, 60 * 75, "Hi Aria,\n\nWould Monday at 3 PM work for the portfolio review? Please bring your three strongest case studies and be ready to talk through the trade-offs you made.\n\nSofia", true); }
+    {   Thread& t = add(PERSONAL, Folder::Inbox, "Can you review my PR?");
+        msg(t, ravi, {ME}, 60 * 24 * 2 + 40, "Hey,\n\nWhen you have a minute, could you look at my PR for the scroll-physics refactor? I'd love a second pair of eyes before I merge.\n\nhttps://devhub.io/ozora/mail/pull/218\n\nRavi"); }
+    {   Thread& t = add(PERSONAL, Folder::Inbox, "Photos from the weekend");
+        msg(t, hana, {ME}, 60 * 24 * 4, "Aria!\n\nThe photos from the hike came out great. The sunrise one is my wallpaper now.\n\nHana").attachments = {{"IMG_2210.jpg", 3145728}, {"IMG_2224.jpg", 2831155}}; }
+    {   Thread& t = add(PERSONAL, Folder::Inbox, "Security alert: new sign-in from Pixel 9");
+        msg(t, orbit, {ME}, 60 * 6, "We noticed a new sign-in to your Orbit Bank account.\n\nDevice: Pixel 9\nLocation: Mumbai, India\n\nIf this was you, no action is needed. If not, secure your account immediately.\n\nOrbit Bank Security", true); }
+    {   Thread& t = add(PERSONAL, Folder::Inbox, "50% off annual plans - ends tonight");
+        msg(t, stream, {ME}, 60 * 2, "Only a few hours left to grab StreamBox annual at half price. Thousands of films, no ads, cancel any time.\n\nThe StreamBox Team", true); }
 
-void MockBackend::deliverIncoming() {
-    static const char* subjects[] = {"Quick question about the build", "Lunch on Friday?", "Your weekly summary is ready"};
-    static const char* bodies[] = {"Hey, did the latest build go out to the testers? I can't see it on my side yet.\n\nThanks!",
-                                   "A few of us are thinking of trying the new ramen place on Friday around 12:30. Are you in?",
-                                   "Here is everything that happened this week: 14 new sign-ups, 3 resolved issues and 1 milestone reached."};
-    int k = m_incoming++ % 3;
-    Thread& t = addThread(subjects[k], k == 2 ? Category::Updates : Category::Primary, {"INBOX"});
-    static const Person senders[] = {{"Sam Whitfield", "sam@whitfield.dev"}, {"Noor Haddad", "noor@haddad.me"}, {"Weekly Digest", "digest@pulse.app"}};
-    addMsg(t, senders[k], {me()}, 0, bodies[k], true);
-    t.s.important = k != 2;
-    refresh(t);
-}
+    // ================================================================ PERSONAL / ARCHIVE ==============================
+    {   Thread& t = add(PERSONAL, Folder::Archive, "Invoice #2043 from Brandt Design");
+        msg(t, leo, {ME}, 60 * 24 * 9, "Hi Aria,\n\nAttached is the invoice for the icon set and the key art. Payment terms are 14 days.\n\nBest,\nLeo").attachments = {{"Invoice-2043.pdf", 98304}}; }
+    {   Thread& t = add(PERSONAL, Folder::Archive, "Thanks for the intro!");
+        msg(t, ME, {tomas}, 60 * 24 * 14 + 30, "Hi Tomas, meet Mei Tanaka - she runs the audio team at Kumo. I think you two should talk.");
+        msg(t, mei, {ME, tomas}, 60 * 24 * 14, "Thanks for the intro, Aria! Tomas, happy to chat any day next week."); }
+    {   Thread& t = add(PERSONAL, Folder::Archive, "[ozora/mail] Pull request #209 merged");
+        msg(t, devhub, {ME}, 60 * 24 * 18, "ravi-shankar merged pull request #209 into main.\n\n  swipe-gesture refactor (+312 -148)"); }
+    {   Thread& t = add(PERSONAL, Folder::Archive, "Your statement is ready");
+        msg(t, orbit, {ME}, 60 * 24 * 21, "Your November statement is ready to view. Statement balance: Rs 24,310.55.").attachments = {{"statement-nov-2026.pdf", 327680}}; }
 
-void MockBackend::tick(float dt) {
-    bool changed = false;
-    const time::Epoch now = time::now();
-    if (m_syncLeft > 0) { m_syncLeft -= dt; if (m_syncLeft <= 0) { m_syncLeft = 0; deliverIncoming(); changed = true; } }
-    for (size_t i = 0; i < m_pending.size();) {
-        m_pending[i].left -= dt;
-        if (m_pending[i].left <= 0) {
-            if (Thread* t = find(m_pending[i].threadId)) { t->s.labels.erase(sys::OUTBOX); refresh(*t); }
-            m_pending.erase(m_pending.begin() + i); changed = true;
-        } else ++i;
-    }
-    for (Thread& t : m_threads) {
-        if (t.s.snoozedUntil && t.s.snoozedUntil <= now) {   // snooze wake-up: back to the top of the inbox, unread
-            t.s.snoozedUntil = 0; t.s.labels.insert(sys::INBOX);
-            for (auto& m : t.messages) m.unread = true;
-            if (!t.messages.empty()) t.messages.back().date = now;
-            refresh(t); changed = true;
-        }
-        if (t.s.scheduledAt && t.s.scheduledAt <= now) { t.s.scheduledAt = 0; t.s.labels.erase(sys::SCHEDULED); refresh(t); changed = true; }
-    }
-    if (changed) touch();
+    // ================================================================ PERSONAL / SPAM =================================
+    {   Thread& t = add(PERSONAL, Folder::Spam, "Congratulations - you've won!!!");
+        msg(t, prize, {ME}, 60 * 24 + 10, "Dear winner, you have been selected to receive a cash prize. Click the link and enter your bank details to claim.", true); }
+    {   Thread& t = add(PERSONAL, Folder::Spam, "Cheap meds, no prescription needed");
+        msg(t, pharma, {ME}, 60 * 24 * 3, "Best prices guaranteed. Order now and get free worldwide shipping."); }
+
+    // ================================================================ GROUP: STUDIO ===================================
+    {   Thread& t = add("studio", Folder::Inbox, "Press kit request from PixelGilde");
+        msg(t, nina, {STUDIO}, 60 * 4, "Hello Ozora team,\n\nWe are preparing a feature on small studios using SDL3 and would love to include Dino. Could you send a press kit with logos, a trailer link and two or three screenshots?\n\nDeadline is next Wednesday.\n\nNina Fischer, PixelGilde", true); }
+    {   Thread& t = add("studio", Folder::Inbox, "Booth at IndieFest - confirm by Friday");
+        msg(t, omar, {STUDIO}, 60 * 22, "Hi,\n\nWe have one small booth left at IndieFest in March. Fee is 400 EUR. Please confirm by Friday if you want it.\n\nOmar");
+        msg(t, priya, {omar, STUDIO}, 60 * 9, "Looping in the team - I think it is worth it if we have a playable Dino build by then. Votes?", true); }
+    {   Thread& t = add("studio", Folder::Inbox, "Invoice reminder - font licence");
+        msg(t, leo, {STUDIO}, 60 * 24 * 2, "Friendly reminder that the licence invoice for the pixel font bundle is due this week.").attachments = {{"font-licence-invoice.pdf", 77824}}; }
+    {   Thread& t = add("studio", Folder::Inbox, "Collab idea: soundtrack");
+        msg(t, mei, {STUDIO}, 60 * 24 * 3, "Our audio team has a slot in January. If Ozora's End needs a soundtrack, let's talk."); }
+    {   Thread& t = add("studio", Folder::Archive, "Welcome to the Ozora Studio mailing group");
+        msg(t, daniel, {STUDIO}, 60 * 24 * 40, "Welcome everyone. This address reaches all five of us. Reply from here to answer as the studio."); }
+    {   Thread& t = add("studio", Folder::Archive, "Trailer feedback round 2");
+        msg(t, tomas, {STUDIO}, 60 * 24 * 12, "Cut 2 is much tighter. The boss-reveal music hit lands great."); }
+    {   Thread& t = add("studio", Folder::Spam, "Boost your Steam wishlists x10");
+        msg(t, crypto, {STUDIO}, 60 * 24 * 2, "We guarantee thousands of wishlists in 48 hours. Only 199 USD."); }
+
+    // ================================================================ GROUP: SUPPORT ==================================
+    {   Thread& t = add("support", Folder::Inbox, "Dino crashes when I resume the app");
+        msg(t, {"Kenji Mori", "kenji.mori@example.jp"}, {SUPPORT}, 60 * 7, "Hi,\n\nI love the game but it freezes on a black screen after I switch apps and come back. Android 14, Pixel 8.\n\nThanks!\nKenji", true); }
+    {   Thread& t = add("support", Folder::Inbox, "Refund request");
+        msg(t, {"Lucia Perez", "lucia.perez@example.es"}, {SUPPORT}, 60 * 30, "Hello, I bought the soundtrack bundle by mistake. Could I get a refund?");
+        msg(t, daniel, {{"Lucia Perez", "lucia.perez@example.es"}}, 60 * 12, "Hi Lucia, no problem - refund issued. It can take 3-5 days to show up."); }
+    {   Thread& t = add("support", Folder::Archive, "Level editor on Windows 11?");
+        msg(t, {"Sam Ortiz", "sam.ortiz@example.com"}, {SUPPORT}, 60 * 24 * 6, "Does the Dino Level Editor run on Windows 11? Great work!");
+        msg(t, ME, {{"Sam Ortiz", "sam.ortiz@example.com"}}, 60 * 24 * 6 - 90, "Yes - Windows 10 and 11 are both supported. Download link is on the site."); }
+    {   Thread& t = add("support", Folder::Spam, "Make money from home!!!");
+        msg(t, prize, {SUPPORT}, 60 * 24 * 5, "Earn 5000 a week. No experience needed."); }
+
+    for (Thread& t : m_threads) refresh(t);
 }
 
 } // namespace om

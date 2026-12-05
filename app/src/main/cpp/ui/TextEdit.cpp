@@ -49,7 +49,6 @@ bool TextEdit::handleKey(const SDL_Event& e) {
         case SDLK_BACKSPACE:
             if (m_caret != m_anchor) { pushUndo(true); deleteSelection(); }
             else if (m_caret > 0) { pushUndo(); size_t to = ctrl ? wordLeft(m_caret) : utf8Prev(m_text, m_caret); std::string t = m_text; t.erase(to, m_caret - to); edit(t, to); }
-            else if (onBackspaceEmpty) onBackspaceEmpty();
             return true;
         case SDLK_DELETE:
             if (m_caret != m_anchor) { pushUndo(true); deleteSelection(); }
@@ -164,41 +163,34 @@ size_t TextEdit::indexAt(Painter& p, float x, float y) const {
     return std::min(idx, endsNl ? L.end - 1 : L.end);
 }
 
-void TextEdit::draw(Painter& p, Gui& g, UiId id, Rect box, const Theme& th, Color textColor, bool requestFocus) {
+void TextEdit::click(float ax, float ay, bool dbl) {
+    if (!m_p) return;
+    const size_t idx = indexAt(*m_p, ax - m_boxAbs.x + m_scrollX, ay - m_boxAbs.y);
+    if (dbl) {                                             // double click: select the word
+        size_t a = idx, b = idx;
+        while (a > 0 && m_text[a - 1] != ' ' && m_text[a - 1] != '\n') a = utf8Prev(m_text, a);
+        while (b < m_text.size() && m_text[b] != ' ' && m_text[b] != '\n') b = utf8Next(m_text, b);
+        m_anchor = a; m_caret = b;
+    } else m_caret = m_anchor = idx;
+    m_blinkT = (float)SDL_GetTicks();
+}
+
+void TextEdit::draw(Painter& p, Rect box, const Look& look) {
     m_p = &p; m_lastW = box.w;
     layout(p, box.w);
     const float lh = p.lineHeight(font);
     m_boxAbs = p.toAbs(box);
-    if (requestFocus && !m_focused) g.setFocus(this);
+    const Color textColor = look.accent;
 
     if (!multiline) {                                      // keep the caret inside the visible window
-        float cx = xOf(p, m_caret) + (m_composing.empty() ? 0 : p.textWidth(m_composing, font));
+        const float cx = xOf(p, m_caret) + (m_composing.empty() ? 0 : p.textWidth(m_composing, font));
         if (cx - m_scrollX > box.w - 4) m_scrollX = cx - box.w + 4;
         if (cx - m_scrollX < 0) m_scrollX = cx;
-        float total = p.textWidth(m_text, font);
-        if (total <= box.w) m_scrollX = 0;
+        if (p.textWidth(m_text, font) <= box.w) m_scrollX = 0;
     } else m_scrollX = 0;
 
-    // pointer: place caret / drag-select (absolute dp coords come from Gui)
-    TextEdit* self = this; Painter* pp = &p;
-    g.dragRegion(id, box, [self, pp, id, &g](DragPhase ph, float ax, float ay) {
-        float lx = ax - self->m_boxAbs.x + self->m_scrollX, ly = ay - self->m_boxAbs.y;
-        size_t idx = self->indexAt(*pp, lx, ly);
-        if (ph == DragPhase::Begin) {
-            g.setFocus(self);
-            if (g.lastClicks() >= 2) {                     // double click: select the word
-                size_t a = idx, b = idx;
-                while (a > 0 && self->m_text[a - 1] != ' ' && self->m_text[a - 1] != '\n') a = utf8Prev(self->m_text, a);
-                while (b < self->m_text.size() && self->m_text[b] != ' ' && self->m_text[b] != '\n') b = utf8Next(self->m_text, b);
-                self->m_anchor = a; self->m_caret = b;
-            } else { self->m_caret = self->m_anchor = idx; }
-            self->m_blinkT = (float)SDL_GetTicks();
-        } else if (ph == DragPhase::Move) { self->m_caret = idx; }
-        (void)id;
-    });
-
     p.pushClip(Rect{box.x - 2, box.y - 2, box.w + 4, box.h + 4});
-    if (m_text.empty() && m_composing.empty() && !hint.empty()) p.text(box.x, box.y, hint, font, th.onSurfaceVar, box.w);
+    if (m_text.empty() && m_composing.empty() && !hint.empty()) p.text(box.x, box.y, hint, font, look.D(0.8f), box.w);
     const size_t sa = std::min(m_caret, m_anchor), sb = std::max(m_caret, m_anchor);
     for (size_t i = 0; i < m_lines.size(); ++i) {
         const Line& L = m_lines[i];
@@ -209,26 +201,26 @@ void TextEdit::draw(Painter& p, Gui& g, UiId id, Rect box, const Theme& th, Colo
         std::string shown = seg; while (!shown.empty() && shown.back() == ' ' && L.end != m_text.size()) shown.pop_back();
         const float ox = box.x - m_scrollX;
         if (sa != sb && sb > L.start && sa < L.end) {
-            size_t a = std::max(sa, L.start), b = std::min(sb, L.end);
-            float x0 = p.textWidth(m_text.substr(L.start, a - L.start), font), x1 = p.textWidth(m_text.substr(L.start, b - L.start), font);
+            const size_t a = std::max(sa, L.start), b = std::min(sb, L.end);
+            const float x0 = p.textWidth(m_text.substr(L.start, a - L.start), font);
+            float x1 = p.textWidth(m_text.substr(L.start, b - L.start), font);
             if (b == L.end && b > 0 && m_text[b - 1] == '\n') x1 += 5;
-            p.fillRect(Rect{ox + x0, y, std::max(2.0f, x1 - x0), lh}, withAlpha(th.primary, 0.28f));
+            p.fillRect(Rect{ox + x0, y, std::max(2.0f, x1 - x0), lh}, look.C(0.4f));
         }
         if (!shown.empty()) p.text(ox, y, shown, font, textColor);
     }
-    // caret + composition
     const size_t li = lineOf(m_caret);
     const float cy = box.y + (multiline ? li * lh : 0);
     float cx = box.x - m_scrollX + xOf(p, m_caret);
-    if (!m_composing.empty()) {
-        float w = p.textWidth(m_composing, font);
+    if (!m_composing.empty()) {                            // IME composition, underlined
+        const float w = p.textWidth(m_composing, font);
         p.text(cx, cy, m_composing, font, textColor);
         p.fillRect(Rect{cx, cy + lh - 2, w, 1.2f}, textColor);
         cx += w;
     }
     m_caretRect = Rect{cx - box.x, cy - box.y, 2, lh};
     if (m_focused && m_caret == m_anchor && (((SDL_GetTicks() - (uint32_t)m_blinkT) / 530) % 2) == 0)
-        p.fillRect(Rect{cx, cy + 1, 2, lh - 2}, th.primary);
+        p.fillRect(Rect{cx, cy + 1, 2, lh - 2}, look.hot);
     p.popClip();
 
     if (m_focused) {                                       // tell the IME / soft keyboard where we are typing

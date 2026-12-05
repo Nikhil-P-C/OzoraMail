@@ -2,111 +2,186 @@
 
 namespace om {
 
-// ============================================================ shared toolbar ===========================================
-namespace threadbar {
-enum { T_BACK, T_ARCHIVE, T_DELETE, T_UNREAD, T_SNOOZE, T_MORE, T_NEWER, T_OLDER };
+enum : uint32_t { K_BACK = 1, K_ACTION };
 
-void draw(MailApp& app, Gui& gui, Rect bar, const ThreadSummary& s, bool showBack, bool showNav) {
-    Ui& ui = app.ui; const Theme& th = ui.th; Painter& p = app.painter;
-    p.fillRect(bar, th.surface);
-    float cy = bar.y + bar.h / 2;
-    if (showBack) wd::iconButton(ui, gui, mk(K_TB, T_BACK), bar.x + 28, cy, icon::back, th.onSurface);
-    float x = bar.x + bar.w - 28;
-    wd::iconButton(ui, gui, mk(K_TB, T_MORE), x, cy, icon::more, th.onSurface); x -= 44;
-    wd::iconButton(ui, gui, mk(K_TB, T_SNOOZE), x, cy, icon::snooze, th.onSurface); x -= 44;
-    wd::iconButton(ui, gui, mk(K_TB, T_UNREAD), x, cy, icon::mark_unread, th.onSurface); x -= 44;
-    wd::iconButton(ui, gui, mk(K_TB, T_DELETE), x, cy, s.labels.count(sys::TRASH) ? icon::delete_forever : icon::trash, th.onSurface); x -= 44;
-    wd::iconButton(ui, gui, mk(K_TB, T_ARCHIVE), x, cy, icon::archive, th.onSurface); x -= 44;
-    if (showNav) {
-        wd::iconButton(ui, gui, mk(K_TB, T_OLDER), x - 8, cy, icon::arrow_down, th.onSurfaceVar, 22); x -= 44;
-        wd::iconButton(ui, gui, mk(K_TB, T_NEWER), x - 8, cy, icon::arrow_up, th.onSurfaceVar, 22);
+ThreadState::ThreadState(MailApp& a, Id id, Folder from) : Screen(a), m_id(std::move(id)), m_from(from) {
+    Name = "thread";
+    app.backend->setRead({m_id}, true);
+    load();
+}
+
+void ThreadState::load() {
+    m_rev = app.backend->revision();
+    m_ok = app.backend->getThread(m_id, m_thread);
+}
+
+static const char* label(Folder f, int which) {
+    static const char* L[3][2] = {{"ARCHIVE", "SPAM"}, {"INBOX", "SPAM"}, {"NOT SPAM", "DELETE"}};
+    return L[(int)f > 2 ? 0 : (int)f][which];
+}
+
+void ThreadState::run(int action) {
+    if (!m_ok) return;
+    const std::vector<Id> ids{m_id};
+    const Folder f = m_thread.s.folder;
+    if (action == 0) { app.reply(m_id); return; }
+    if (f == Folder::Spam && action == 2) {                    // delete forever: press twice
+        if (m_armLeft <= 0) { m_armLeft = 3.0f; app.toast("PRESS DELETE AGAIN TO REMOVE IT FOR GOOD", "", {}, 3.0f); return; }
+        app.backend->deleteForever(ids); app.toast("DELETED"); app.popState(); return;
     }
+    if (action == 2) app.move(ids, "MARKED AS SPAM", [&](MailBackend& b) { b.markSpam(ids); });
+    else if (f == Folder::Inbox) app.move(ids, "ARCHIVED", [&](MailBackend& b) { b.archive(ids); });
+    else app.move(ids, "MOVED TO INBOX", [&](MailBackend& b) { b.moveToInbox(ids); });
+    app.popState();
 }
 
-bool handle(MailApp& app, const UiEvent& e, const ThreadSummary& s, const Id& cur, std::function<void()> removed, std::function<void()> back, std::function<void(int)> nav) {
-    if (e.type != UiEvType::Click || kindOf(e.id) != K_TB) return false;
-    const std::vector<Id> ids{s.id};
-    switch (indexOf(e.id)) {
-        case T_BACK: if (back) back(); break;
-        case T_ARCHIVE: runAct(app, Act::Archive, ids, cur, removed); break;
-        case T_DELETE: runAct(app, s.labels.count(sys::TRASH) ? Act::DeleteForever : Act::Trash, ids, cur, removed); break;
-        case T_UNREAD: runAct(app, Act::MarkUnread, ids, cur, back ? back : removed); break;
-        case T_SNOOZE: runAct(app, Act::Snooze, ids, cur, removed); break;
-        case T_NEWER: if (nav) nav(-1); break;
-        case T_OLDER: if (nav) nav(+1); break;
-        case T_MORE: showOverflow(app, {s}, cur, e.x + 8, e.y + 8, removed); break;
-    }
-    return true;
-}
-} // namespace threadbar
-
-// ============================================================ ThreadState ==============================================
-ThreadState::ThreadState(MailApp& app, Id id, std::vector<Id> sib) : m_app(app), m_gui(app.painter), m_view(app), m_sib(std::move(sib)) {
-    Name = "thread"; m_view.open(id);
-}
-void ThreadState::onEnter() {}
-
-void ThreadState::goTo(int delta) {
-    auto it = std::find(m_sib.begin(), m_sib.end(), m_view.id());
-    if (it == m_sib.end()) return;
-    long idx = (it - m_sib.begin()) + delta;
-    if (idx < 0 || idx >= (long)m_sib.size()) return;
-    m_view.open(m_sib[idx]);
-}
-void ThreadState::advance(int preferred) {
-    // preferred: 0 newer, 1 older, 2 back to list (Settings > auto-advance)
-    auto it = std::find(m_sib.begin(), m_sib.end(), m_view.id());
-    if (preferred != 2 && it != m_sib.end()) {
-        long idx = (it - m_sib.begin()) + (preferred == 0 ? -1 : 1);
-        if (idx >= 0 && idx < (long)m_sib.size()) { Id next = m_sib[idx]; m_sib.erase(it); m_view.open(next); return; }
-    }
-    m_app.popState();
-}
-
-void ThreadState::update(float dt) {
-    m_in = approach(m_in, 1.0f, 20.0f, dt); if (m_in > 0.995f) m_in = 1;
-    m_gui.update(dt); m_view.update(dt);
-    if (m_view.gone()) { m_app.popState(); return; }
-    UiEvent ev;
-    while (m_gui.pop(ev)) {
-        if (m_view.onEvent(ev)) continue;
-        threadbar::handle(m_app, ev, m_view.summary(), m_label, [this] { advance(m_app.prefs.autoAdvance); }, [this] { m_app.popState(); }, [this](int d) { goTo(d); });
-    }
-}
-
-bool ThreadState::handleEvents(SDL_Event& e) {
-    if (fw::input::IsBackKey(e) || (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_ESCAPE)) { m_app.popState(); return true; }
-    if (e.type == SDL_EVENT_KEY_DOWN && !m_gui.focus() && !e.key.repeat) {
-        const bool shift = e.key.mod & SDL_KMOD_SHIFT; const std::vector<Id> ids{m_view.id()};
+bool ThreadState::handle(SDL_Event& e) {
+    if (isBack(e) || (e.type == SDL_EVENT_KEY_DOWN && e.key.key == SDLK_BACKSPACE)) { app.popState(); return true; }
+    if (e.type == SDL_EVENT_KEY_DOWN && !e.key.repeat && !ctrl(e)) {
         switch (e.key.key) {
-            case SDLK_E: runAct(m_app, Act::Archive, ids, m_label, [this] { advance(m_app.prefs.autoAdvance); }); return true;
-            case SDLK_3: if (shift) { runAct(m_app, Act::Trash, ids, m_label, [this] { advance(m_app.prefs.autoAdvance); }); return true; } break;
-            case SDLK_R: m_app.composeReply(m_view.id(), m_view.thread().messages.empty() ? "" : m_view.thread().messages.back().id, ReplyKind::Reply); return true;
-            case SDLK_A: m_app.composeReply(m_view.id(), m_view.thread().messages.empty() ? "" : m_view.thread().messages.back().id, ReplyKind::ReplyAll); return true;
-            case SDLK_F: m_app.composeReply(m_view.id(), m_view.thread().messages.empty() ? "" : m_view.thread().messages.back().id, ReplyKind::Forward); return true;
-            case SDLK_J: goTo(+1); return true;
-            case SDLK_K: goTo(-1); return true;
-            case SDLK_U: m_app.popState(); return true;
-            case SDLK_S: m_app.backend->setStarred(ids, !m_view.summary().starred); return true;
+            case SDLK_R: run(0); return true;
+            case SDLK_A: run(1); return true;
+            case SDLK_S: run(2); return true;
             default: break;
         }
     }
-    m_gui.handle(e);
-    return true;                                           // full-screen: nothing underneath may react
+    if (e.type == SDL_EVENT_KEY_DOWN) {
+        const float page = std::max(80.0f, m_scroll.view - 60);
+        switch (e.key.key) {
+            case SDLK_DOWN: m_scroll.wheel(60); return true;
+            case SDLK_UP: m_scroll.wheel(-60); return true;
+            case SDLK_PAGEDOWN: case SDLK_SPACE: m_scroll.wheel(page); return true;
+            case SDLK_PAGEUP: m_scroll.wheel(-page); return true;
+            default: break;
+        }
+    }
+    if (e.type == SDL_EVENT_GAMEPAD_BUTTON_DOWN) {
+        switch (e.gbutton.button) {
+            case SDL_GAMEPAD_BUTTON_DPAD_DOWN: m_scroll.wheel(80); return true;
+            case SDL_GAMEPAD_BUTTON_DPAD_UP: m_scroll.wheel(-80); return true;
+            case SDL_GAMEPAD_BUTTON_SOUTH: run(0); return true;
+            case SDL_GAMEPAD_BUTTON_WEST: run(1); return true;
+            case SDL_GAMEPAD_BUTTON_NORTH: run(2); return true;
+            default: break;
+        }
+    }
+    return gui.handle(e);
 }
 
-void ThreadState::render(SDL_Renderer*) {
-    Painter& p = m_app.painter; Ui& ui = m_app.ui; const Theme& th = ui.th;
-    m_gui.beginFrame();
-    const float e = easeOutCubic(m_in);
-    p.push((1 - e) * 48, 0); p.pushAlpha(0.2f + 0.8f * e);
-    p.fillRect(ui.screen(), th.surface);
-    Rect bar{0, ui.safe.top, ui.w, 56};
-    Rect body{0, ui.safe.top + 56, ui.w, ui.h - ui.safe.top - 56};
-    m_view.draw(m_gui, body);
-    threadbar::draw(m_app, m_gui, bar, m_view.summary(), true, !m_sib.empty());
-    p.fillRect(Rect{0, 0, ui.w, ui.safe.top}, th.surface);
-    p.popAlpha(); p.pop();
+void ThreadState::tick(float dt) {
+    m_scroll.update(dt);
+    if (m_armLeft > 0) m_armLeft -= dt;
+    if (app.backend->revision() != m_rev) load();
+    UiEvent ev;
+    while (gui.pop(ev)) {
+        if (ev.type != UiEvType::Click) continue;
+        if (kindOf(ev.id) == K_BACK) app.popState();
+        else if (kindOf(ev.id) == K_ACTION) run((int)indexOf(ev.id));
+    }
+}
+
+void ThreadState::draw(Painter& p) {
+    const Look& L = app.look; const View& v = app.view;
+    const float colX = v.colX(), colW = v.colW(), cx = colX + colW / 2;
+    float y = v.safeT + 14;
+
+    // ---- top bar: BACK and where we came from ----
+    {
+        const Font f = font::label; const float lh = p.lineHeight(f), w = p.spacedWidth("< BACK", f, 0.2f) + 24;
+        const Rect b{colX, y - 6, w, lh + 12};
+        gui.region(mk(K_BACK), b);
+        const bool hot = gui.hovered(mk(K_BACK)) || gui.pressed(mk(K_BACK));
+        if (hot) p.glow(Rect{b.x - 30, b.y - 20, b.w + 60, b.h + 40}, L.core, 0.3f);
+        p.shadowSpaced(colX + 12, y, "< BACK", f, hot ? L.hot : L.accent, 0.2f);
+        const std::string where = (m_ok && m_thread.s.scope != PERSONAL ? m_thread.s.scope : std::string("personal")) + "  -  " + folderName(m_ok ? m_thread.s.folder : m_from);
+        std::string up; for (char c : where) up += (c >= 'a' && c <= 'z') ? (char)(c - 32) : c;
+        p.textRight(colX + colW, y + 2, up, font::tiny, L.D(1));
+        y += lh + 22;
+    }
+    if (!m_ok) { p.spacedCenter(cx, y + 60, "THIS CONVERSATION IS GONE", font::label, L.D(1), 0.2f); return; }
+
+    // ---- scrolling content: subject, actions, messages ----
+    const Rect view{0, y, v.w, v.h - y};
+    p.pushClip(view);
+    gui.scrollRegion(view, m_scroll);
+    p.push(0, y - std::round(m_scroll.offset));
+    float cy = 0;
+
+    const Font sf = font::title;
+    const auto lines = p.wrap(m_thread.s.subject, sf, colW - 4, 4);
+    const float slh = p.lineHeight(sf) + 2;
+    p.glow(Rect{colX - 60, -10, colW + 120, (float)lines.size() * slh + 50}, L.core, 0.18f + 0.06f * L.pulse);
+    for (const std::string& ln : lines) { p.shadowText(colX, cy, ln, sf, L.accent); cy += slh; }
+    cy += 6;
+    p.hfade(Rect{colX, cy, colW, 1}, L.A(0.4f), L.A(0)); cy += 14;
+
+    // action buttons (REPLY + two folder actions), flowing onto a second line on narrow screens
+    {
+        const Folder f = m_thread.s.folder;
+        const char* names[3] = {"REPLY", label(f, 0), (f == Folder::Spam && m_armLeft > 0) ? "SURE?" : label(f, 1)};
+        const float bh = 40, gap = 10; float x = colX, rowY = cy;
+        for (int i = 0; i < 3; ++i) {
+            const float w = std::max(104.0f, p.spacedWidth(names[i], font::label, 0.2f) + 40);
+            if (x + w > colX + colW + 0.5f && x > colX) { x = colX; rowY += bh + gap; }
+            const Rect b{x, rowY, w, bh};
+            const UiId id = mk(K_ACTION, i);
+            gui.region(id, b);
+            L.button(p, b, names[i], i == 0, gui.hovered(id) || gui.pressed(id), false);
+            x += w + gap;
+        }
+        cy = rowY + bh + 18;
+    }
+
+    // messages
+    const Font bf = font::text, nf = font::row;
+    const float pad = 16, inner = colW - 2 * pad, blh = p.lineHeight(bf) + 5;
+    for (size_t mi = 0; mi < m_thread.messages.size(); ++mi) {
+        const Message& m = m_thread.messages[mi];
+        const auto body = p.wrap(m.body, bf, inner);
+        std::string to; for (size_t i = 0; i < m.to.size(); ++i) to += (i ? ", " : "") + m.to[i].display();
+        std::string cc; for (size_t i = 0; i < m.cc.size(); ++i) cc += (i ? ", " : "") + m.cc[i].display();
+        const float h = pad + p.lineHeight(nf) + 4 + p.lineHeight(font::tiny) + (cc.empty() ? 0 : p.lineHeight(font::tiny) + 2) + 12 + 1 + 12
+                      + (float)body.size() * blh + (m.attachments.empty() ? 0 : 14 + (float)m.attachments.size() * 24) + pad;
+        const Rect r{colX, cy, colW, h};
+        if (mi + 1 == m_thread.messages.size()) m_lastTop = cy;
+        // only paint what is visible
+        if (cy + h >= m_scroll.offset - 10 && cy <= m_scroll.offset + view.h + 10) {
+            L.panel(p, r, m.unread ? 0.5f : 0.25f, 0.62f);
+            float ty = cy + pad;
+            L.bullet(p, colX + pad + 4, ty + p.lineHeight(nf) / 2, m.unread, 4);
+            const std::string when = time::fullDate(m.date);
+            const float ww = p.textWidth(when, font::tiny);
+            p.shadowText(colX + pad + 16, ty, m.from.display(), nf, L.accent, inner - 16 - ww - 10);
+            p.text(colX + colW - pad - ww, ty + 4, when, font::tiny, L.D(1));
+            ty += p.lineHeight(nf) + 4;
+            p.text(colX + pad + 16, ty, "TO  " + to, font::tiny, L.D(1), inner - 16);
+            ty += p.lineHeight(font::tiny);
+            if (!cc.empty()) { ty += 2; p.text(colX + pad + 16, ty, "CC  " + cc, font::tiny, L.D(1), inner - 16); ty += p.lineHeight(font::tiny); }
+            ty += 12;
+            p.hfade(Rect{colX + pad, ty, inner, 1}, L.A(0.3f), L.A(0.05f)); ty += 13;
+            for (const std::string& ln : body) { if (!ln.empty()) p.text(colX + pad, ty, ln, bf, L.A(0.88f)); ty += blh; }
+            if (!m.attachments.empty()) {
+                ty += 14;
+                for (const Attachment& a : m.attachments) {
+                    p.diamond(colX + pad + 4, ty + 9, 3.2f, L.A(1));
+                    const std::string sz = time::shortSize(a.size);
+                    const float sw = p.textWidth(sz, font::textS);
+                    p.text(colX + pad + 16, ty + 1, a.name, font::textS, L.A(0.85f), inner - 16 - sw - 12);
+                    p.textRight(colX + colW - pad, ty + 1, sz, font::textS, L.D(1));
+                    ty += 24;
+                }
+            }
+        }
+        cy += h + 12;
+    }
+    cy += 24 + v.safeB;
+    p.pop(); p.popClip();
+
+    m_scroll.setSizes(cy, view.h);
+    if (!m_placed) {                                        // open on the newest message, like a chat
+        m_placed = true;
+        if (m_thread.messages.size() > 1) m_scroll.scrollTo(std::min(m_lastTop - 12, m_scroll.maxOffset()), false);
+    }
 }
 
 } // namespace om
