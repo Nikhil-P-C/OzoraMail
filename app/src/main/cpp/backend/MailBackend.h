@@ -38,6 +38,12 @@ public:
     virtual std::vector<Folder> foldersOf(const Ids&) const = 0; // for Undo: remember where each thread was
     virtual void restoreFolders(const Ids&, const std::vector<Folder>&) = 0;
 
+    // ---- connection feedback (optional; the mock has none) ----
+    // Bytes of one attachment of a message (false while the body is still downloading).
+    virtual bool attachmentData(const Id&, int, std::string& /*name*/, std::string& /*data*/) const { return false; }
+    virtual std::string status() const { return ""; }          // "" when idle, else "SYNCING" / "OFFLINE" - shown next to the mailbox info line
+    virtual std::string takeNotice() { return ""; }            // one pending message for a toast ("SEND FAILED: ..."), or ""
+
     // ---- composing ----
     virtual Id send(const Draft& d) = 0;                         // returns the new message id
 };

@@ -3,6 +3,7 @@
 #pragma once
 #include <functional>
 #include <memory>
+#include "backend/ImapBackend.h"
 #include "backend/MailBackend.h"
 #include "fw/core/App.h"
 #include "ui/Gui.h"
@@ -19,6 +20,8 @@ struct AppOptions {
     time::Epoch nowOverride = 0;
     std::string script;                  // automation script (tests / screenshots)
     std::string outDir = ".";
+    std::string caFile;                  // extra trusted CA for the mail server (private CA / tests)
+    std::string host, port;              // override server host / IMAP port (tests)
 };
 
 // What the current window looks like, in dp. Updated every frame; screens lay themselves out from it.
@@ -32,6 +35,7 @@ struct View {
 
 class MailApp : public fw::App {
 public:
+    // backend == nullptr: the real server is used (login screen on first run); pass MockBackend for the demo
     MailApp(const fw::AppConfig& cfg, std::unique_ptr<MailBackend> backend, AppOptions opts = {});
     ~MailApp() override;
 
@@ -45,7 +49,13 @@ public:
     void openThread(const Id& id, Folder from);
     void compose(Draft init);
     void reply(const Id& threadId);
-    void back();                                              // Esc / Android back on the root screen: send the app to the background
+    void back();
+    // ---- accounts ----
+    const MailConfig& mailConfig() const { return m_cfg; }
+    void useConfig(const MailConfig& c);                      // connect with these accounts and show the mailbox
+    void signedOut();                                         // forget the accounts and show the login screen
+    void addGroup();                                          // sign in to one more (group) mailbox
+    void openAccounts();                                      // add a group mailbox / sign out                                              // Esc / Android back on the root screen: send the app to the background
 
     // ---- shared behaviour ----
     void toast(const std::string& msg, const std::string& action = "", std::function<void()> onAction = {}, float seconds = 4.0f);
@@ -65,6 +75,9 @@ private:
     Toast* m_toast = nullptr;
     std::unique_ptr<DevScript> m_script;
     float m_sinceStart = 0;
+    MailConfig m_cfg;
+    void showRoot();
+    void applyOverrides();
 };
 
 } // namespace om

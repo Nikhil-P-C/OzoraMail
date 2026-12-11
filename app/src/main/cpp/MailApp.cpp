@@ -1,6 +1,9 @@
 #include "MailApp.h"
 #include <cstdio>
+#include "core/Store.h"
 #include "screens/ComposeState.h"
+#include "screens/LoginState.h"
+#include "screens/AccountsState.h"
 #include "screens/MailboxState.h"
 #include "screens/ThreadState.h"
 #include "screens/Toast.h"
@@ -52,7 +55,7 @@ struct DevScript {
                 if (kname == "escape") it.ev.key.key = SDLK_ESCAPE; else if (kname == "enter") it.ev.key.key = SDLK_RETURN;
                 else if (kname == "backspace") it.ev.key.key = SDLK_BACKSPACE; else if (kname == "tab") it.ev.key.key = SDLK_TAB;
                 else if (kname == "left") it.ev.key.key = SDLK_LEFT; else if (kname == "right") it.ev.key.key = SDLK_RIGHT;
-                else if (kname == "down") it.ev.key.key = SDLK_DOWN; else if (kname == "up") it.ev.key.key = SDLK_UP;
+                else if (kname == "end") it.ev.key.key = SDLK_END; else if (kname == "down") it.ev.key.key = SDLK_DOWN; else if (kname == "up") it.ev.key.key = SDLK_UP;
                 else if (kname.size() == 1) it.ev.key.key = (SDL_Keycode)kname[0];
                 it.delay = 1; items.push_back(it); pause(4);
             } else if (cmd == "text") { Item it; it.ev.type = SDL_EVENT_TEXT_INPUT; it.s = rest; it.delay = 1; items.push_back(it); pause(4); }
@@ -91,7 +94,10 @@ void MailApp::onStart() {
     auto toastOverlay = std::make_unique<Toast>(*this);
     m_toast = toastOverlay.get();
     pushOverlay(std::move(toastOverlay));
-    pushState(std::make_unique<MailboxState>(*this));
+    if (!backend) {                                              // real server: saved accounts, or the login screen
+        if (store::load(m_cfg)) { applyOverrides(); backend = std::make_unique<ImapBackend>(m_cfg); pushState(std::make_unique<MailboxState>(*this)); }
+        else { applyOverrides(); pushState(std::make_unique<LoginState>(*this, LoginState::Personal)); }
+    } else pushState(std::make_unique<MailboxState>(*this));
     if (!opts.script.empty()) {
         size_t n = 0; char* data = (char*)SDL_LoadFile(opts.script.c_str(), &n);
         if (data) {
@@ -120,8 +126,30 @@ void MailApp::onFrameBegin(float dt) {
         view.safeL = sa.x * k; view.safeT = sa.y * k; view.safeR = (ww - sa.x - sa.w) * k; view.safeB = (wh - sa.y - sa.h) * k;
     }
     look.update(dt);
+    if (backend) { const std::string n = backend->takeNotice(); if (!n.empty()) toast(n, "", {}, 5.0f); }
     if (m_script) m_script->tick(*this);
 }
+
+void MailApp::applyOverrides() {
+    m_cfg.caFile = opts.caFile;
+    if (!opts.host.empty()) m_cfg.imapHost = m_cfg.smtpHost = opts.host;
+    if (!opts.port.empty()) { const auto p = split(opts.port, ','); m_cfg.imapPort = std::atoi(p[0].c_str()); if (p.size() > 1) m_cfg.smtpPort = std::atoi(p[1].c_str()); }
+}
+void MailApp::showRoot() {
+    const size_t n = stateStack().size();
+    for (size_t i = 0; i < n; ++i) popState();
+    if (backend) pushState(std::make_unique<MailboxState>(*this)); else pushState(std::make_unique<LoginState>(*this, LoginState::Personal));
+}
+void MailApp::useConfig(const MailConfig& c) {
+    m_cfg = c; applyOverrides();
+    backend.reset();                                             // stops the old workers before the new ones start
+    backend = std::make_unique<ImapBackend>(m_cfg);
+    scope = PERSONAL; folder = Folder::Inbox;
+    showRoot();
+}
+void MailApp::signedOut() { backend.reset(); m_cfg = MailConfig{}; applyOverrides(); scope = PERSONAL; folder = Folder::Inbox; showRoot(); }
+void MailApp::addGroup() { if (backend) pushState(std::make_unique<LoginState>(*this, LoginState::Group)); }
+void MailApp::openAccounts() { if (backend) pushState(std::make_unique<AccountsState>(*this)); }
 
 void MailApp::back() { SDL_MinimizeWindow(window()); }
 

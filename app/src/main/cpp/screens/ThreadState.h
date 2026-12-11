@@ -21,6 +21,9 @@ private:
     Id m_id; Folder m_from;
     Thread m_thread; bool m_ok = false;
     uint64_t m_rev = 0;
+    void save(int msg, int att);
+    std::vector<std::vector<std::string>> m_wrap;   // wrapped body lines per message, rebuilt only when the data or width changes
+    float m_wrapW = 0;
     ScrollView m_scroll;
     bool m_placed = false;                    // scrolled to the newest message once
     float m_lastTop = 0, m_armLeft = 0;       // DELETE (Spam) needs a second press

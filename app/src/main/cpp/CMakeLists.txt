@@ -27,6 +27,31 @@ else()
     find_package(SDL3_ttf REQUIRED CONFIG)
 endif()
 
+# ---- TLS (mbedTLS): IMAPS 993 + SMTP STARTTLS 587 with certificate verification ---------------------------------------
+# Order: vendor/mbedtls (copy of github.com/Mbed-TLS/mbedtls, tag v3.6.x, with its submodules) -> system package ->
+# downloaded automatically from GitHub at configure time.
+if(EXISTS "${OZORA_VENDOR_DIR}/mbedtls/CMakeLists.txt")
+    set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+    set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+    set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+    add_subdirectory(${OZORA_VENDOR_DIR}/mbedtls mbedtls EXCLUDE_FROM_ALL)
+else()
+    find_package(MbedTLS 3.6 QUIET CONFIG)
+    if(NOT MbedTLS_FOUND)
+        include(FetchContent)
+        set(ENABLE_PROGRAMS OFF CACHE BOOL "" FORCE)
+        set(ENABLE_TESTING OFF CACHE BOOL "" FORCE)
+        set(MBEDTLS_FATAL_WARNINGS OFF CACHE BOOL "" FORCE)
+        FetchContent_Declare(mbedtls GIT_REPOSITORY https://github.com/Mbed-TLS/mbedtls.git GIT_TAG v3.6.2 GIT_SHALLOW TRUE)
+        FetchContent_MakeAvailable(mbedtls)
+    endif()
+endif()
+if(NOT TARGET MbedTLS::mbedtls)
+    add_library(MbedTLS::mbedtls ALIAS mbedtls)
+    add_library(MbedTLS::mbedx509 ALIAS mbedx509)
+    add_library(MbedTLS::mbedcrypto ALIAS mbedcrypto)
+endif()
+
 # A mail client plays no audio and shows no bitmaps: build the framework with TrueType only.
 set(FW_WITH_MIXER OFF CACHE BOOL "" FORCE)
 set(FW_WITH_IMAGE OFF CACHE BOOL "" FORCE)
@@ -34,10 +59,11 @@ add_subdirectory(${OZORA_FRAMEWORK_DIR} ${CMAKE_CURRENT_BINARY_DIR}/fw)
 
 set(OZORAMAIL_SOURCES
     main.cpp MailApp.cpp
-    core/Time.cpp
-    backend/MockBackend.cpp
+    core/Time.cpp core/Store.cpp core/Files.cpp
+    net/Conn.cpp mail/Mime.cpp mail/Imap.cpp mail/Smtp.cpp
+    backend/MockBackend.cpp backend/ImapBackend.cpp
     ui/Painter.cpp ui/Look.cpp ui/Gui.cpp ui/TextEdit.cpp
-    screens/Toast.cpp screens/MailboxState.cpp screens/ThreadState.cpp screens/ComposeState.cpp)
+    screens/Toast.cpp screens/MailboxState.cpp screens/ThreadState.cpp screens/ComposeState.cpp screens/LoginState.cpp screens/AccountsState.cpp)
 
 if(ANDROID)
     add_library(main SHARED ${OZORAMAIL_SOURCES})      # SDLActivity loads libmain.so
@@ -48,7 +74,7 @@ else()
 endif()
 target_include_directories(${OZORAMAIL_TARGET} PRIVATE ${CMAKE_CURRENT_SOURCE_DIR})
 target_compile_definitions(${OZORAMAIL_TARGET} PRIVATE SDL_DISABLE_HIDAPI)
-target_link_libraries(${OZORAMAIL_TARGET} PRIVATE fw SDL3::SDL3 SDL3_ttf::SDL3_ttf)
+target_link_libraries(${OZORAMAIL_TARGET} PRIVATE fw SDL3::SDL3 SDL3_ttf::SDL3_ttf MbedTLS::mbedtls MbedTLS::mbedx509 MbedTLS::mbedcrypto)
 if(ANDROID)
     target_link_libraries(${OZORAMAIL_TARGET} PRIVATE log android)
 else()

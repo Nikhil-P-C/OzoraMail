@@ -1,8 +1,9 @@
 #include "screens/ThreadState.h"
+#include "core/Files.h"
 
 namespace om {
 
-enum : uint32_t { K_BACK = 1, K_ACTION };
+enum : uint32_t { K_BACK = 1, K_ACTION, K_SAVE };
 
 ThreadState::ThreadState(MailApp& a, Id id, Folder from) : Screen(a), m_id(std::move(id)), m_from(from) {
     Name = "thread";
@@ -13,11 +14,19 @@ ThreadState::ThreadState(MailApp& a, Id id, Folder from) : Screen(a), m_id(std::
 void ThreadState::load() {
     m_rev = app.backend->revision();
     m_ok = app.backend->getThread(m_id, m_thread);
+    m_wrap.clear();
+}
+
+void ThreadState::save(int mi, int ai) {
+    std::string name, data, res;
+    if (!app.backend->attachmentData(m_id, ai, name, data)) { app.toast("STILL DOWNLOADING - TRY AGAIN IN A MOMENT"); return; }
+    if (files::saveDownload(name, data, res)) app.toast("SAVED: " + res, "", {}, 6.0f); else app.toast(res, "", {}, 5.0f);
+    (void)mi;
 }
 
 static const char* label(Folder f, int which) {
-    static const char* L[3][2] = {{"ARCHIVE", "SPAM"}, {"INBOX", "SPAM"}, {"NOT SPAM", "DELETE"}};
-    return L[(int)f > 2 ? 0 : (int)f][which];
+    static const char* L[4][2] = {{"ARCHIVE", "SPAM"}, {"INBOX", "SPAM"}, {"NOT SPAM", "DELETE"}, {"", ""}};
+    return L[(int)f][which];
 }
 
 void ThreadState::run(int action) {
@@ -25,6 +34,7 @@ void ThreadState::run(int action) {
     const std::vector<Id> ids{m_id};
     const Folder f = m_thread.s.folder;
     if (action == 0) { app.reply(m_id); return; }
+    if (f == Folder::Sent) return;
     if (f == Folder::Spam && action == 2) {                    // delete forever: press twice
         if (m_armLeft <= 0) { m_armLeft = 3.0f; app.toast("PRESS DELETE AGAIN TO REMOVE IT FOR GOOD", "", {}, 3.0f); return; }
         app.backend->deleteForever(ids); app.toast("DELETED"); app.popState(); return;
@@ -51,6 +61,8 @@ bool ThreadState::handle(SDL_Event& e) {
             case SDLK_DOWN: m_scroll.wheel(60); return true;
             case SDLK_UP: m_scroll.wheel(-60); return true;
             case SDLK_PAGEDOWN: case SDLK_SPACE: m_scroll.wheel(page); return true;
+            case SDLK_END: m_scroll.scrollTo(m_scroll.maxOffset(), false); return true;
+            case SDLK_HOME: m_scroll.scrollTo(0, false); return true;
             case SDLK_PAGEUP: m_scroll.wheel(-page); return true;
             default: break;
         }
@@ -77,6 +89,7 @@ void ThreadState::tick(float dt) {
         if (ev.type != UiEvType::Click) continue;
         if (kindOf(ev.id) == K_BACK) app.popState();
         else if (kindOf(ev.id) == K_ACTION) run((int)indexOf(ev.id));
+        else if (kindOf(ev.id) == K_SAVE) save((int)(indexOf(ev.id) >> 8), (int)(indexOf(ev.id) & 255));
     }
 }
 
@@ -120,7 +133,7 @@ void ThreadState::draw(Painter& p) {
         const Folder f = m_thread.s.folder;
         const char* names[3] = {"REPLY", label(f, 0), (f == Folder::Spam && m_armLeft > 0) ? "SURE?" : label(f, 1)};
         const float bh = 40, gap = 10; float x = colX, rowY = cy;
-        for (int i = 0; i < 3; ++i) {
+        for (int i = 0; i < (f == Folder::Sent ? 1 : 3); ++i) {
             const float w = std::max(104.0f, p.spacedWidth(names[i], font::label, 0.2f) + 40);
             if (x + w > colX + colW + 0.5f && x > colX) { x = colX; rowY += bh + gap; }
             const Rect b{x, rowY, w, bh};
@@ -137,11 +150,13 @@ void ThreadState::draw(Painter& p) {
     const float pad = 16, inner = colW - 2 * pad, blh = p.lineHeight(bf) + 5;
     for (size_t mi = 0; mi < m_thread.messages.size(); ++mi) {
         const Message& m = m_thread.messages[mi];
-        const auto body = p.wrap(m.body, bf, inner);
+        if (m_wrap.size() != m_thread.messages.size() || m_wrapW != inner) { m_wrap.assign(m_thread.messages.size(), {}); m_wrapW = inner; }
+        if (m_wrap[mi].empty() && !m.body.empty()) m_wrap[mi] = p.wrap(m.body, bf, inner);
+        const std::vector<std::string>& body = m_wrap[mi];
         std::string to; for (size_t i = 0; i < m.to.size(); ++i) to += (i ? ", " : "") + m.to[i].display();
         std::string cc; for (size_t i = 0; i < m.cc.size(); ++i) cc += (i ? ", " : "") + m.cc[i].display();
         const float h = pad + p.lineHeight(nf) + 4 + p.lineHeight(font::tiny) + (cc.empty() ? 0 : p.lineHeight(font::tiny) + 2) + 12 + 1 + 12
-                      + (float)body.size() * blh + (m.attachments.empty() ? 0 : 14 + (float)m.attachments.size() * 24) + pad;
+                      + (float)body.size() * blh + (m.attachments.empty() ? 0 : 14 + (float)m.attachments.size() * 36) + pad;
         const Rect r{colX, cy, colW, h};
         if (mi + 1 == m_thread.messages.size()) m_lastTop = cy;
         // only paint what is visible
@@ -159,16 +174,27 @@ void ThreadState::draw(Painter& p) {
             if (!cc.empty()) { ty += 2; p.text(colX + pad + 16, ty, "CC  " + cc, font::tiny, L.D(1), inner - 16); ty += p.lineHeight(font::tiny); }
             ty += 12;
             p.hfade(Rect{colX + pad, ty, inner, 1}, L.A(0.3f), L.A(0.05f)); ty += 13;
-            for (const std::string& ln : body) { if (!ln.empty()) p.text(colX + pad, ty, ln, bf, L.A(0.88f)); ty += blh; }
+            {   // only the visible lines are drawn (long mails stay cheap)
+                const int first = std::max(0, (int)((m_scroll.offset - 20 - ty) / blh)), last = std::min((int)body.size(), (int)((m_scroll.offset + view.h + 20 - ty) / blh) + 1);
+                for (int li = first; li < last; ++li) if (!body[li].empty()) p.text(colX + pad, ty + li * blh, body[li], bf, L.A(0.88f));
+                ty += (float)body.size() * blh;
+            }
             if (!m.attachments.empty()) {
                 ty += 14;
-                for (const Attachment& a : m.attachments) {
-                    p.diamond(colX + pad + 4, ty + 9, 3.2f, L.A(1));
+                for (size_t ai = 0; ai < m.attachments.size(); ++ai) {
+                    const Attachment& a = m.attachments[ai];
                     const std::string sz = time::shortSize(a.size);
+                    const float bw = 64, bh = 26; const Rect sb{colX + colW - pad - bw, ty, bw, bh};
+                    const UiId sid = mk(K_SAVE, (uint32_t)(mi * 256 + std::min<size_t>(ai, 255)));
+                    gui.region(sid, sb);
+                    const bool hot = gui.hovered(sid) || gui.pressed(sid);
+                    p.fillRect(sb, hot ? L.C(0.3f) : Color{0, 0, 0, 150}); p.strokeRect(sb, hot ? L.A(1) : L.A(0.55f));
+                    p.spacedCenter(sb.x + bw / 2, sb.y + (bh - p.lineHeight(font::tiny)) / 2, "SAVE", font::tiny, L.accent, 0.15f);
+                    p.diamond(colX + pad + 4, ty + 13, 3.2f, L.A(1));
                     const float sw = p.textWidth(sz, font::textS);
-                    p.text(colX + pad + 16, ty + 1, a.name, font::textS, L.A(0.85f), inner - 16 - sw - 12);
-                    p.textRight(colX + colW - pad, ty + 1, sz, font::textS, L.D(1));
-                    ty += 24;
+                    p.text(colX + pad + 16, ty + 4, a.name, font::textS, L.A(0.85f), inner - 16 - bw - sw - 24);
+                    p.textRight(sb.x - 10, ty + 4, sz, font::textS, L.D(1));
+                    ty += 36;
                 }
             }
         }
