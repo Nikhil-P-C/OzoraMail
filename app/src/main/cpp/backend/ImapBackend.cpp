@@ -1,3 +1,4 @@
+#include <atomic>
 #include "backend/ImapBackend.h"
 #include <algorithm>
 #include <chrono>
@@ -11,6 +12,9 @@ struct ImapBackend::Session {
     MailboxCfg cfg; imap::Client cl;
     std::thread th; std::mutex qmu; std::condition_variable cv; std::deque<Job> q; bool stop = false;
     std::map<Folder, std::string> names; bool online = false; bool reportedOffline = false;
+    std::atomic<bool> reconnect{false}, force{false};      // set by refresh(): drop the connection / re-read everything on the next pass
+    std::map<Folder, std::pair<uint32_t, uint32_t>> sig;   // (uidNext, exists) of each folder at the last full sync: unchanged = nothing to fetch
+    int cycle = 0; std::string err;
 };
 
 static const Folder SYNCED[4] = {Folder::Inbox, Folder::Archive, Folder::Spam, Folder::Sent};
@@ -31,6 +35,18 @@ ImapBackend::~ImapBackend() {
 ImapBackend::Session* ImapBackend::sessionFor(const Id& scope) const { for (auto& s : m_sessions) if (s->cfg.scope == scope) return s.get(); return nullptr; }
 ImapBackend::Entry* ImapBackend::findLocked(const Id& id) { auto it = m_entries.find(id); return it == m_entries.end() ? nullptr : &it->second; }
 void ImapBackend::note(const std::string& m) { std::lock_guard<std::mutex> l(m_mu); if (m_notices.empty() || m_notices.back() != m) m_notices.push_back(m); }
+void ImapBackend::refresh(bool reconnect) {
+    for (auto& sp : m_sessions) {
+        Session& s = *sp;
+        if (reconnect) s.reconnect = true;
+        s.force = true;
+        bool queued = false;
+        { std::lock_guard<std::mutex> l(s.qmu); for (const Job& j : s.q) if (j.kind == Job::Sync) queued = true; }
+        if (!queued) { Job j; j.kind = Job::Sync; push(s, j); }
+        else s.cv.notify_one();
+    }
+}
+
 void ImapBackend::push(Session& s, Job j) { { std::lock_guard<std::mutex> l(s.qmu); s.q.push_back(std::move(j)); } s.cv.notify_one(); }
 
 Account ImapBackend::account() const {
@@ -181,9 +197,15 @@ bool ImapBackend::ensure(Session& s) {
     return true;
 }
 
-void ImapBackend::syncFolder(Session& s, Folder f) {
-    imap::SelectInfo info; if (!s.cl.select(s.names[f], info)) return;
-    std::vector<uint32_t> uids; if (!s.cl.searchAll(uids)) return;
+// false = the connection (or the folder) did not answer; the caller reconnects and tries once more.
+bool ImapBackend::syncFolder(Session& s, Folder f, bool force) {
+    imap::SelectInfo info; if (!s.cl.select(s.names[f], info)) { s.err = s.cl.error(); return false; }
+    const auto sig = std::make_pair(info.uidNext, info.exists);
+    {   // nothing new and nothing gone since the last full pass: skip the heavy part (flag changes are caught every 5th poll)
+        auto it = s.sig.find(f);
+        if (!force && it != s.sig.end() && it->second == sig && (s.cycle % 5) != 0) return true;
+    }
+    std::vector<uint32_t> uids; if (!s.cl.searchAll(uids)) { s.err = s.cl.error(); return false; }
     std::sort(uids.begin(), uids.end());
     if ((int)uids.size() > m_cfg.maxPerFolder) uids.erase(uids.begin(), uids.end() - m_cfg.maxPerFolder);
 
@@ -198,8 +220,8 @@ void ImapBackend::syncFolder(Session& s, Folder f) {
     }
     std::vector<uint32_t> fresh; for (uint32_t u : uids) if (!std::binary_search(known.begin(), known.end(), u) && !std::count(known.begin(), known.end(), u)) fresh.push_back(u);
     std::vector<imap::Msg> got, flags;
-    if (!fresh.empty() && !s.cl.fetchHeaders(fresh, got)) { note("SYNC FAILED: " + s.cl.error()); return; }
-    if (!s.cl.fetchFlags(flags)) { note("SYNC FAILED: " + s.cl.error()); return; }
+    if (!fresh.empty() && !s.cl.fetchHeaders(fresh, got)) { s.err = s.cl.error(); return false; }
+    if (!s.cl.fetchFlags(flags)) { s.err = s.cl.error(); return false; }
 
     std::lock_guard<std::mutex> l(m_mu);
     for (const imap::Msg& m : got) {
@@ -237,20 +259,35 @@ void ImapBackend::syncFolder(Session& s, Folder f) {
         if (fl != seen.end()) { e.t.s.unread = !fl->second; for (Message& m : e.t.messages) m.unread = !fl->second; }
         ++it;
     }
+    s.sig[f] = sig;
     ++m_rev;
+    return true;
+}
+
+bool ImapBackend::syncAll(Session& s, bool force) {
+    ++s.cycle;
+    for (int attempt = 0; attempt < 2; ++attempt) {
+        bool ok = true;
+        for (Folder f : SYNCED) if (!syncFolder(s, f, force)) { ok = false; break; }
+        if (ok) return true;
+        s.cl.close(); s.online = false;                                   // dead or confused connection: start over once
+        if (attempt == 0 && ensure(s)) { force = true; continue; }
+        break;
+    }
+    note("SYNC FAILED: " + s.err); return false;
 }
 
 void ImapBackend::runJob(Session& s, Job& j) {
     switch (j.kind) {
-        case Job::Sync: for (Folder f : SYNCED) syncFolder(s, f); break;
+        case Job::Sync: syncAll(s, s.force.exchange(false)); break;
         case Job::Move: {
             imap::SelectInfo info;
             bool ok = s.cl.select(s.names[j.from], info) && s.cl.moveTo(j.uid, s.names[j.to]);
             { std::lock_guard<std::mutex> l(m_mu); if (Entry* e = findLocked(j.id)) { if (e->pending > 0) --e->pending; } }
             if (!ok) note("MOVE FAILED: " + s.cl.error());
-            syncFolder(s, j.from); syncFolder(s, j.to); break;
+            syncFolder(s, j.from, true); syncFolder(s, j.to, true); break;
         }
-        case Job::Delete: { imap::SelectInfo info; if (!(s.cl.select(s.names[j.from], info) && s.cl.remove(j.uid))) { note("DELETE FAILED: " + s.cl.error()); syncFolder(s, j.from); } break; }
+        case Job::Delete: { imap::SelectInfo info; if (!(s.cl.select(s.names[j.from], info) && s.cl.remove(j.uid))) { note("DELETE FAILED: " + s.cl.error()); syncFolder(s, j.from, true); } break; }
         case Job::Flag: { imap::SelectInfo info; if (!(s.cl.select(s.names[j.from], info) && s.cl.setFlag(j.uid, "\\Seen", j.on))) note("COULD NOT UPDATE READ STATE: " + s.cl.error()); break; }
         case Job::Body: {
             imap::SelectInfo info; std::string raw;
@@ -284,8 +321,9 @@ void ImapBackend::loop(Session& s) {
             if (!s.q.empty() && !first) { j = std::move(s.q.front()); s.q.pop_front(); have = true; }
         }
         ++m_busy;
+        if (s.reconnect.exchange(false)) { s.cl.close(); s.online = false; }             // the app came back from the background
         if (!ensure(s)) { --m_busy; first = false; if (have) push(s, j); continue; }       // keep the job, retry after the back-off wait
-        if (first || !have) { for (Folder f : SYNCED) syncFolder(s, f); first = false; }
+        if (first || !have) { syncAll(s, first || s.force.exchange(false)); first = false; }
         else runJob(s, j);
         if (!s.cl.connected()) s.online = false;
         --m_busy;

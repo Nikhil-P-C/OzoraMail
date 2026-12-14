@@ -130,6 +130,22 @@ void MailApp::onFrameBegin(float dt) {
     if (m_script) m_script->tick(*this);
 }
 
+void MailApp::refresh(bool reconnect, bool announce) {
+    if (!backend) return;
+    const Uint64 now = SDL_GetTicks();
+    if (!reconnect && now - m_lastRefresh < 1500) return;                          // pull + button + focus events must not pile up
+    m_lastRefresh = now;
+    backend->refresh(reconnect);
+    if (announce) toast("REFRESHING...", "", {}, 1.5f);
+}
+
+bool MailApp::onEvent(SDL_Event& e) {
+    // back from the background (phone slept, app switched): the old connection is probably dead, so reconnect and sync at once
+    if (e.type == SDL_EVENT_DID_ENTER_FOREGROUND) refresh(true);
+    else if (e.type == SDL_EVENT_WINDOW_FOCUS_GAINED) refresh(false);
+    return false;
+}
+
 void MailApp::applyOverrides() {
     m_cfg.caFile = opts.caFile;
     if (!opts.host.empty()) m_cfg.imapHost = m_cfg.smtpHost = opts.host;

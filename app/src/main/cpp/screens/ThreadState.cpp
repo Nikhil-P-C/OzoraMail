@@ -20,7 +20,7 @@ void ThreadState::load() {
 void ThreadState::save(int mi, int ai) {
     std::string name, data, res;
     if (!app.backend->attachmentData(m_id, ai, name, data)) { app.toast("STILL DOWNLOADING - TRY AGAIN IN A MOMENT"); return; }
-    if (files::saveDownload(name, data, res)) app.toast("SAVED: " + res, "", {}, 6.0f); else app.toast(res, "", {}, 5.0f);
+    if (files::saveDownload(name, data, res)) { const size_t a = res.find("Android/"); app.toast("SAVED: " + (a == std::string::npos ? res : res.substr(a)), "", {}, 6.0f); } else app.toast(res, "", {}, 5.0f);
     (void)mi;
 }
 

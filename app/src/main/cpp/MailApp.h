@@ -54,6 +54,8 @@ public:
     const MailConfig& mailConfig() const { return m_cfg; }
     void useConfig(const MailConfig& c);                      // connect with these accounts and show the mailbox
     void signedOut();                                         // forget the accounts and show the login screen
+    // Ask the server for news now. `reconnect` drops the connection first (use after the app was in the background).
+    void refresh(bool reconnect = false, bool announce = false);
     void addGroup();                                          // sign in to one more (group) mailbox
     void openAccounts();                                      // add a group mailbox / sign out                                              // Esc / Android back on the root screen: send the app to the background
 
@@ -70,6 +72,7 @@ public:
 protected:
     void onStart() override;
     void onFrameBegin(float dt) override;
+    bool onEvent(SDL_Event& e) override;
 
 private:
     Toast* m_toast = nullptr;
@@ -77,6 +80,7 @@ private:
     float m_sinceStart = 0;
     MailConfig m_cfg;
     void showRoot();
+    Uint64 m_lastRefresh = 0;
     void applyOverrides();
 };
 

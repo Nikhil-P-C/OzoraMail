@@ -50,6 +50,7 @@ public:
     std::vector<Folder> foldersOf(const Ids&) const override;
     void restoreFolders(const Ids& ids, const std::vector<Folder>& f) override;
     Id send(const Draft& d) override;
+    void refresh(bool reconnect) override;
     bool attachmentData(const Id& id, int index, std::string& name, std::string& data) const override;
     std::string status() const override;
     std::string takeNotice() override;
@@ -65,7 +66,8 @@ private:
     void push(Session& s, Job j);
     void loop(Session& s);
     bool ensure(Session& s);
-    void syncFolder(Session& s, Folder f);
+    bool syncFolder(Session& s, Folder f, bool force);
+    bool syncAll(Session& s, bool force);
     void runJob(Session& s, Job& j);
     void note(const std::string& m);
     Entry* findLocked(const Id& id);

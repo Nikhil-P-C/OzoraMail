@@ -1,9 +1,10 @@
 #include "screens/MailboxState.h"
 #include "screens/ThreadState.h"
+#include "fw/input/Pointer.h"
 
 namespace om {
 
-enum : uint32_t { K_SCOPE = 1, K_TAB, K_ROW, K_ACT, K_COMPOSE, K_ACCOUNTS };
+enum : uint32_t { K_SCOPE = 1, K_TAB, K_ROW, K_ACT, K_COMPOSE, K_ACCOUNTS, K_REFRESH };
 static constexpr float ROW_H = 80, ROW_GAP = 8, BAR_H = 80;
 static const Folder TABS[4] = {Folder::Inbox, Folder::Archive, Folder::Spam, Folder::Sent};
 
@@ -66,6 +67,13 @@ void MailboxState::act(int which, int row) {
 // ---- input --------------------------------------------------------------------------------------------------------
 bool MailboxState::handle(SDL_Event& e) {
     if (e.type == SDL_EVENT_MOUSE_MOTION || e.type == SDL_EVENT_MOUSE_BUTTON_DOWN || e.type == SDL_EVENT_FINGER_DOWN) m_kb = false;
+    if (fw::input::IsPointerDown(e)) {                                              // pull-to-refresh: drag down 90 dp while at the top
+        float x, y; gui.toDp(e, x, y); m_pullY0 = y;
+        m_pull = m_scroll.offset < 2 && !(e.type == SDL_EVENT_MOUSE_BUTTON_DOWN && e.button.button != SDL_BUTTON_LEFT);
+    } else if (m_pull && fw::input::IsPointerMotion(e)) {
+        float x, y; gui.toDp(e, x, y);
+        if (y - m_pullY0 > 90) { m_pull = false; app.refresh(false, true); }
+    } else if (fw::input::IsPointerUp(e)) m_pull = false;
     if (e.type == SDL_EVENT_KEY_DOWN) {
         const bool shift = (e.key.mod & SDL_KMOD_SHIFT) != 0;
         switch (e.key.key) {
@@ -78,6 +86,7 @@ bool MailboxState::handle(SDL_Event& e) {
             case SDLK_A: if (!e.key.repeat) act(0, m_focus); return true;
             case SDLK_S: if (!e.key.repeat) act(1, m_focus); return true;
             case SDLK_C: if (!e.key.repeat && !ctrl(e)) app.compose(Draft{}); return true;
+            case SDLK_R: case SDLK_F5: if (!e.key.repeat) app.refresh(false, true); return true;
             case SDLK_ESCAPE: case SDLK_AC_BACK: app.back(); return true;
             default: return false;
         }
@@ -109,6 +118,7 @@ void MailboxState::tick(float dt) {
         const uint32_t i = indexOf(ev.id);
         switch (kindOf(ev.id)) {
             case K_SCOPE: if (ev.type == UiEvType::Click) { if (i > m_groups.size()) app.addGroup(); else setScope((int)i); } break;
+            case K_REFRESH: if (ev.type == UiEvType::Click) app.refresh(false, true); break;
             case K_ACCOUNTS: if (ev.type == UiEvType::Click) app.openAccounts(); break;
             case K_TAB: if (ev.type == UiEvType::Click) setFolder(TABS[i]); break;
             case K_ROW:
@@ -178,6 +188,12 @@ void MailboxState::draw(Painter& p) {
     L.title(p, cx, y, "OZORA MAIL", tf);
     y += p.lineHeight(tf) + 14;
 
+    {   // REFRESH: look for new mail now (also: pull the list down, press R, or just come back to the app)
+        const Font f = font::tiny; const std::string t = "REFRESH"; const float w = p.spacedWidth("REFRESH", f, 0.18f) + 20, h = p.lineHeight(f) + 14;
+        const Rect b{colX, v.safeT + 6, w, h}; const UiId id = mk(K_REFRESH); gui.region(id, b);
+        const bool hot = gui.hovered(id) || gui.pressed(id);
+        p.strokeRect(b, hot ? L.A(1) : L.A(0.45f)); p.spacedCenter(b.x + w / 2, b.y + 7, t, f, hot ? L.hot : L.accent, 0.18f);
+    }
     {   // ACCOUNTS: switch account, add or remove groups
         const Font f = font::tiny; const std::string t = "ACCOUNTS"; const float w = p.spacedWidth(t, f, 0.18f) + 20, h = p.lineHeight(f) + 14;
         const Rect b{colX + colW - w, v.safeT + 6, w, h}; const UiId id = mk(K_ACCOUNTS); gui.region(id, b);

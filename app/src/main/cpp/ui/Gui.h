@@ -45,6 +45,7 @@ class Gui {
 public:
     explicit Gui(Painter& p) : m_p(p) {}
 
+    void toDp(const SDL_Event& e, float& x, float& y) const;     // pointer position of an event, in dp
     void beginFrame();
     void region(UiId id, Rect r, int flags = R_CLICK);
     void scrollRegion(Rect r, ScrollView& sv);
@@ -65,7 +66,6 @@ private:
     struct Press { bool active = false, captured = false, longFired = false; UiId id = 0; int flags = 0; float x0 = 0, y0 = 0, lastY = 0, t0 = 0; ScrollView* sv = nullptr; };
     struct Sample { float t, y; };
 
-    void toDp(const SDL_Event& e, float& x, float& y) const;
     const Reg* topAt(float x, float y) const;
     ScrollReg* scrollAt(float x, float y);
 

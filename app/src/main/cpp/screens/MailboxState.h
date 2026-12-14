@@ -30,6 +30,7 @@ private:
     ScrollView m_scroll;
     int  m_focus = 0, m_longRow = -1;
     bool m_kb = false;                         // keyboard/gamepad drove the last input: show the focus highlight
+    bool m_pull = false; float m_pullY0 = 0;   // pull down from the top of the list to refresh
     Id   m_armed; float m_armLeft = 0;         // "DELETE" in Spam needs a second press
     float m_listTop = 0;
 };

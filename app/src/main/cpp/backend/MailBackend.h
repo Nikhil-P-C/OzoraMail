@@ -41,6 +41,9 @@ public:
     // ---- connection feedback (optional; the mock has none) ----
     // Bytes of one attachment of a message (false while the body is still downloading).
     virtual bool attachmentData(const Id&, int, std::string& /*name*/, std::string& /*data*/) const { return false; }
+    // Ask the server for news now (pull-to-refresh, REFRESH button, app back in the foreground). `reconnect` also drops the
+    // connection first, because after the phone slept it may be dead without anyone having noticed.
+    virtual void refresh(bool /*reconnect*/ = false) {}
     virtual std::string status() const { return ""; }          // "" when idle, else "SYNCING" / "OFFLINE" - shown next to the mailbox info line
     virtual std::string takeNotice() { return ""; }            // one pending message for a toast ("SEND FAILED: ..."), or ""
 

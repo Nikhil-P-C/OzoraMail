@@ -1,6 +1,6 @@
 // core/Files.h - saving a downloaded attachment. Desktop: the user's Downloads folder. Android: the app's external
-// storage "Download" folder (Files app -> Android/data/<package>/files/Download); a MediaStore/SAF bridge via JNI
-// would put it in the shared Downloads folder.
+// media folder: Android/media/<package>/Download (visible in the Files app, no permission needed); Android/data/... is only a
+// fallback because Android 11+ hides it. A MediaStore bridge via JNI would put files in the shared Downloads folder.
 #pragma once
 #include <string>
 namespace om::files {
