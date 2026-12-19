@@ -70,4 +70,72 @@ inline std::string utf8Encode(uint32_t cp) {
 inline std::string firstGlyph(const std::string& s) { size_t i = 0; while (i < s.size() && !((unsigned char)s[i] > 32)) ++i; if (i >= s.size()) return "?"; return s.substr(i, utf8Next(s, i) - i); }
 inline std::string upperGlyph(std::string g) { if (g.size() == 1 && g[0] >= 'a' && g[0] <= 'z') g[0] = (char)(g[0] - 32); return g; }
 
+// ---- emoji -------------------------------------------------------------------------------------------------------
+// The text stack draws emoji from a bundled colour font (Twemoji, COLR) and treats a whole emoji sequence (flag, family,
+// skin tone, keycap, text-presentation + VS16) as one cluster for caret movement, backspace and letter-spacing.
+inline uint32_t utf8Decode(const std::string& s, size_t i, size_t* len = nullptr) {
+    const unsigned char c = (unsigned char)s[i]; uint32_t cp = c; size_t n = 1;
+    if (c >= 0xF0 && i + 3 < s.size() + 0) { cp = c & 7; n = 4; }
+    else if (c >= 0xE0) { cp = c & 15; n = 3; }
+    else if (c >= 0xC0) { cp = c & 31; n = 2; }
+    if (i + n > s.size()) { if (len) *len = 1; return c; }
+    for (size_t k = 1; k < n; ++k) cp = (cp << 6) | ((unsigned char)s[i + k] & 63);
+    if (len) *len = n; return cp;
+}
+inline bool isEmojiModifier(uint32_t c) { return c >= 0x1F3FB && c <= 0x1F3FF; }
+inline bool isRegionalIndicator(uint32_t c) { return c >= 0x1F1E6 && c <= 0x1F1FF; }
+// code points that are emoji by default (Emoji_Presentation); others only count when followed by U+FE0F
+inline bool isEmojiDefault(uint32_t c) {
+    if (c >= 0x1F300 && c <= 0x1FAFF) return !(c >= 0x1F1E6 && c <= 0x1F1FF) && !isEmojiModifier(c) ? true : false;
+    switch (c) {
+        case 0x231A: case 0x231B: case 0x23F0: case 0x23F3: case 0x25FD: case 0x25FE: case 0x2614: case 0x2615: case 0x267F: case 0x2693:
+        case 0x26A1: case 0x26AA: case 0x26AB: case 0x26BD: case 0x26BE: case 0x26C4: case 0x26C5: case 0x26CE: case 0x26D4: case 0x26EA:
+        case 0x26F2: case 0x26F3: case 0x26F5: case 0x26FA: case 0x26FD: case 0x2705: case 0x270A: case 0x270B: case 0x2728: case 0x274C:
+        case 0x274E: case 0x2753: case 0x2754: case 0x2755: case 0x2757: case 0x2795: case 0x2796: case 0x2797: case 0x27B0: case 0x27BF:
+        case 0x2B1B: case 0x2B1C: case 0x2B50: case 0x2B55: return true;
+    }
+    return (c >= 0x23E9 && c <= 0x23EC) || (c >= 0x2648 && c <= 0x2653);
+}
+// byte length of the emoji cluster that starts at s[i], 0 when s[i] is not the start of one
+inline size_t emojiLen(const std::string& s, size_t i) {
+    if (i >= s.size() || (unsigned char)s[i] < 0x80) {                          // keycap: 1 / # / * + FE0F? + 20E3
+        if (i < s.size()) { const char ch = s[i]; if ((ch >= '0' && ch <= '9') || ch == '#' || ch == '*') {
+            size_t j = i + 1; if (s.compare(j, 3, "\xEF\xB8\x8F") == 0) j += 3;
+            if (s.compare(j, 3, "\xE2\x83\xA3") == 0) return j + 3 - i; } }
+        return 0;
+    }
+    size_t n = 0; uint32_t c = utf8Decode(s, i, &n); size_t j = i + n;
+    if (isRegionalIndicator(c)) {                                                // flag = two regional indicators
+        if (j < s.size()) { size_t n2 = 0; if (isRegionalIndicator(utf8Decode(s, j, &n2))) return j + n2 - i; }
+        return n;
+    }
+    bool vs = false;
+    if (j + 2 < s.size() + 0 && s.compare(j, 3, "\xEF\xB8\x8F") == 0) vs = true;
+    if (!isEmojiDefault(c) && !vs) return 0;
+    for (;;) {                                                                   // base [FE0F] [tone] [tags] (ZWJ base ...)*
+        if (s.compare(j, 3, "\xEF\xB8\x8F") == 0) j += 3;
+        size_t m = 0;
+        if (j < s.size() && (unsigned char)s[j] >= 0xF0) {
+            uint32_t d = utf8Decode(s, j, &m);
+            if (isEmojiModifier(d)) j += m;
+            else if (d >= 0xE0020 && d <= 0xE007F) { while (j < s.size() && (unsigned char)s[j] >= 0xF0) { d = utf8Decode(s, j, &m); if (d < 0xE0020 || d > 0xE007F) break; j += m; } }
+        }
+        if (s.compare(j, 3, "\xE2\x80\x8D") == 0 && j + 3 < s.size()) {         // ZWJ followed by another emoji
+            size_t m2 = 0; uint32_t d = utf8Decode(s, j + 3, &m2);
+            const bool more = isEmojiDefault(d) || (j + 3 + m2 + 2 < s.size() + 0 && s.compare(j + 3 + m2, 3, "\xEF\xB8\x8F") == 0);
+            if (more) { j += 3 + m2; continue; }
+        }
+        break;
+    }
+    return j - i;
+}
+// next / previous caret position that treats an emoji sequence as one character
+inline size_t clusterNext(const std::string& s, size_t i) { const size_t e = emojiLen(s, i); return e ? i + e : utf8Next(s, i); }
+inline size_t clusterPrev(const std::string& s, size_t i) {
+    if (i == 0) return 0;
+    const size_t p = utf8Prev(s, i);
+    for (size_t k = (p > 40 ? p - 40 : 0); k < p; k = utf8Next(s, k)) { const size_t e = emojiLen(s, k); if (e && k + e >= i && k < i) return k; }
+    return p;
+}
+
 } // namespace om

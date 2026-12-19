@@ -7,6 +7,8 @@
 #include "screens/MailboxState.h"
 #include "screens/ThreadState.h"
 #include "screens/Toast.h"
+#include "screens/Banner.h"
+#include "platform/Notify.h"
 
 namespace om {
 
@@ -94,8 +96,12 @@ void MailApp::onStart() {
     auto toastOverlay = std::make_unique<Toast>(*this);
     m_toast = toastOverlay.get();
     pushOverlay(std::move(toastOverlay));
+    auto bannerOverlay = std::make_unique<Banner>(*this);
+    m_banner = bannerOverlay.get();
+    pushOverlay(std::move(bannerOverlay));
+    platform::init();
     if (!backend) {                                              // real server: saved accounts, or the login screen
-        if (store::load(m_cfg)) { applyOverrides(); backend = std::make_unique<ImapBackend>(m_cfg); pushState(std::make_unique<MailboxState>(*this)); }
+        if (store::load(m_cfg)) { applyOverrides(); backend = std::make_unique<ImapBackend>(m_cfg); attachBackend(); pushState(std::make_unique<MailboxState>(*this)); }
         else { applyOverrides(); pushState(std::make_unique<LoginState>(*this, LoginState::Personal)); }
     } else pushState(std::make_unique<MailboxState>(*this));
     if (!opts.script.empty()) {
@@ -126,7 +132,11 @@ void MailApp::onFrameBegin(float dt) {
         view.safeL = sa.x * k; view.safeT = sa.y * k; view.safeR = (ww - sa.x - sa.w) * k; view.safeB = (wh - sa.y - sa.h) * k;
     }
     look.update(dt);
-    if (backend) { const std::string n = backend->takeNotice(); if (!n.empty()) toast(n, "", {}, 5.0f); }
+    if (backend) {
+        const std::string n = backend->takeNotice(); if (!n.empty()) toast(n, "", {}, 5.0f);
+        const std::vector<Arrival> arr = backend->takeArrivals();
+        if (!arr.empty() && m_notify && m_banner) m_banner->show(arr);
+    }
     if (m_script) m_script->tick(*this);
 }
 
@@ -160,10 +170,30 @@ void MailApp::useConfig(const MailConfig& c) {
     m_cfg = c; applyOverrides();
     backend.reset();                                             // stops the old workers before the new ones start
     backend = std::make_unique<ImapBackend>(m_cfg);
+    attachBackend();
     scope = PERSONAL; folder = Folder::Inbox;
     showRoot();
 }
-void MailApp::signedOut() { backend.reset(); m_cfg = MailConfig{}; applyOverrides(); scope = PERSONAL; folder = Folder::Inbox; showRoot(); }
+void MailApp::signedOut() { platform::setBackgroundService(false); backend.reset(); m_cfg = MailConfig{}; applyOverrides(); scope = PERSONAL; folder = Folder::Inbox; showRoot(); }
+void MailApp::attachBackend() {
+    m_notify = m_cfg.notify;
+    backend->setArrivalHook([this](const std::vector<Arrival>&) {              // worker thread: in the background the service's watcher announces it, otherwise the banner does
+        if (!m_notify) return true;
+        return !platform::inForeground() && platform::hasBackgroundWatcher();
+    });
+    platform::setBackgroundService(m_cfg.notify);
+    if (m_cfg.notify) platform::requestNotificationPermission();
+}
+void MailApp::setNotify(bool on) {
+    m_cfg.notify = on; m_notify = on; store::save(m_cfg);
+    platform::setBackgroundService(on);
+    if (on) platform::requestNotificationPermission();
+}
+void MailApp::openMail(const Arrival& a) {
+    scope = a.scope; folder = Folder::Inbox;
+    showRoot();                                                  // a fresh mailbox screen on that mailbox, then the message on top of it
+    openThread(a.id, Folder::Inbox);
+}
 void MailApp::addGroup() { if (backend) pushState(std::make_unique<LoginState>(*this, LoginState::Group)); }
 void MailApp::openAccounts() { if (backend) pushState(std::make_unique<AccountsState>(*this)); }
 

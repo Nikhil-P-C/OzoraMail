@@ -1,9 +1,12 @@
 #include "ui/Painter.h"
 #include <cmath>
+#include "platform/Notify.h"
 
 namespace om {
 
-static const char* facePath(Face f) { return f == Face::Pixel ? "Fonts/Pixel Game.otf" : "Fonts/Inter-Regular.otf"; }
+static const char* facePath(Face f) {
+    return f == Face::Pixel ? "Fonts/Pixel Game.otf" : f == Face::Body ? "Fonts/Inter-Regular.otf" : "Fonts/Twemoji.Mozilla.ttf";
+}
 
 Painter::~Painter() {
     for (auto& kv : m_text) if (kv.second.tex) SDL_DestroyTexture(kv.second.tex);
@@ -132,15 +135,19 @@ TTF_Font* Painter::fontFor(Font f) {
     if (t && !m_prepared[t]) {
         m_prepared[t] = true;
         TTF_SetFontHinting(t, f.face == Face::Pixel ? TTF_HINTING_NORMAL : TTF_HINTING_LIGHT);
-        if (f.face == Face::Pixel)                           // glyphs the pixel font lacks (accents, symbols) come from the body face
-            if (TTF_Font* body = m_assets.font(facePath(Face::Body), (float)px)) TTF_AddFallbackFont(t, body);
+        if (f.face == Face::Emoji) SDL_Log("OzoraMail emoji font loaded, has U+1F600: %d", (int)TTF_FontHasGlyph(t, 0x1F600));
+        if (f.face != Face::Emoji) {
+            if (f.face == Face::Pixel)                       // glyphs the pixel font lacks (accents, symbols) come from the body face
+                if (TTF_Font* body = m_assets.font(facePath(Face::Body), (float)px)) TTF_AddFallbackFont(t, body);
+            if (TTF_Font* em = m_assets.font(facePath(Face::Emoji), (float)px)) TTF_AddFallbackFont(t, em);   // so measuring / wrapping know emoji widths
 #ifdef __ANDROID__
-        static const char* fb[] = {"/system/fonts/NotoColorEmoji.ttf", "/system/fonts/NotoSansCJK-Regular.ttc", "/system/fonts/DroidSansFallback.ttf"};
-        for (const char* p : fb) {
-            SDL_PathInfo info; if (!SDL_GetPathInfo(p, &info)) continue;
-            if (TTF_Font* ff = m_assets.font(p, (float)px)) TTF_AddFallbackFont(t, ff);
-        }
+            static const char* fb[] = {"/system/fonts/NotoSansCJK-Regular.ttc", "/system/fonts/DroidSansFallback.ttf"};
+            for (const char* p : fb) {
+                SDL_PathInfo info; if (!SDL_GetPathInfo(p, &info)) continue;
+                if (TTF_Font* ff = m_assets.font(p, (float)px)) TTF_AddFallbackFont(t, ff);
+            }
 #endif
+        }
     }
     return t;
 }
@@ -162,8 +169,15 @@ Painter::TexEntry* Painter::textTexture(const std::string& s, Font f) {
     const std::string k = fontKey(f) + s;
     auto it = m_text.find(k);
     if (it != m_text.end()) { it->second.used = m_frame; return &it->second; }
-    TTF_Font* t = fontFor(f); if (!t) return nullptr;
-    SDL_Surface* surf = TTF_RenderText_Blended(t, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
+    SDL_Surface* surf = nullptr;
+    if (f.face == Face::Emoji) {                                                                                  // the phone's own emoji renderer, when it has one
+        surf = platform::renderEmoji(s, std::max(6, (int)std::lround(f.size * m_scale)));
+        static bool said = false; if (!said) { said = true; SDL_Log("OzoraMail emoji: system renderer %s", surf ? "works" : "unavailable, using the bundled font"); }
+    }
+    if (!surf) {
+        TTF_Font* t = fontFor(f); if (!t) return nullptr;
+        surf = TTF_RenderText_Blended(t, s.c_str(), s.size(), SDL_Color{255, 255, 255, 255});
+    }
     if (!surf) return nullptr;
     TexEntry e; e.tex = SDL_CreateTextureFromSurface(m_r, surf); e.w = surf->w; e.h = surf->h; e.used = m_frame;
     SDL_DestroySurface(surf);
@@ -183,7 +197,7 @@ std::string Painter::ellipsize(const std::string& s, Font f, float maxW) {
     if (maxW <= 0 || textWidth(s, f) <= maxW) return s;
     const float ell = textWidth("\xE2\x80\xA6", f);
     std::vector<size_t> ends;                                // byte offset after each character
-    for (size_t i = 0; i < s.size(); i = utf8Next(s, i)) ends.push_back(utf8Next(s, i));
+    for (size_t i = 0; i < s.size(); i = clusterNext(s, i)) ends.push_back(clusterNext(s, i));
     int lo = 0, hi = (int)ends.size();                       // lo = number of characters known to fit
     while (lo < hi) {
         const int mid = (lo + hi + 1) / 2;
@@ -194,12 +208,59 @@ std::string Painter::ellipsize(const std::string& s, Font f, float maxW) {
     return out + "\xE2\x80\xA6";
 }
 
+bool Painter::emojiShaping() {
+    if (m_shaping >= 0) return m_shaping == 1;
+    TTF_Font* t = m_assets.font(facePath(Face::Emoji), 32.0f); int w1 = 0, w2 = 0, h = 0;
+    if (t) { TTF_GetStringSize(t, "\xF0\x9F\x87\xAE", 0, &w1, &h); TTF_GetStringSize(t, "\xF0\x9F\x87\xAE\xF0\x9F\x87\xB3", 0, &w2, &h); }
+    m_shaping = (w1 > 0 && w2 < w1 * 1.8f) ? 1 : 0; return m_shaping == 1;
+}
+std::string Painter::emojiRun(const std::string& run) {
+    if (emojiShaping()) return run;
+    std::string o;                                           // no shaping: skin tones and joiners would show as stray glyphs
+    for (size_t i = 0; i < run.size();) {
+        size_t n = 0; const uint32_t c = utf8Decode(run, i, &n);
+        if (c != 0x200D && c != 0xFE0F && !isEmojiModifier(c) && !(c >= 0xE0020 && c <= 0xE007F) && c != 0x20E3) o += run.substr(i, n);
+        i += n;
+    }
+    return o.empty() ? run : o;
+}
+
 float Painter::text(float x, float y, const std::string& s, Font f, Color c, float maxW) {
     if (s.empty()) return 0;
     c = col(c); if (c.a == 0) return 0;
     const std::string shown = maxW > 0 ? ellipsize(s, f, maxW) : s;
+    bool plain = true; for (unsigned char ch : shown) if (ch >= 0x80) { plain = false; break; }
+    const float dyBase = std::round((y + m_oy) * m_scale);
+    if (!plain) {                                            // emoji runs are drawn untinted from the colour font
+        std::vector<std::pair<std::string, bool>> runs; size_t i = 0, a = 0;
+        while (i < shown.size()) {
+            const size_t e = emojiLen(shown, i);
+            if (e) { if (i > a) runs.push_back({shown.substr(a, i - a), false}); runs.push_back({emojiRun(shown.substr(i, e)), true}); i += e; a = i; }
+            else i = utf8Next(shown, i);
+        }
+        if (!runs.empty()) {
+            if (a < shown.size()) runs.push_back({shown.substr(a), false});
+            float cx = std::round((x + m_ox) * m_scale), total = 0; const float lineH = lineHeight(f) * m_scale;
+            for (auto& r : runs) {
+                if (r.second) {
+                    TexEntry* e = textTexture(r.first, Font{Face::Emoji, f.size}); if (!e) continue;
+                    const bool shadow = c.r + c.g + c.b < 40;       // the menu's black drop shadow: draw a dark silhouette
+                    SDL_FRect d{cx, dyBase + std::round((lineH - e->h) / 2), (float)e->w, (float)e->h};
+                    if (shadow) SDL_SetTextureColorMod(e->tex, c.r, c.g, c.b); else SDL_SetTextureColorMod(e->tex, 255, 255, 255);
+                    SDL_SetTextureAlphaMod(e->tex, c.a); SDL_RenderTexture(m_r, e->tex, nullptr, &d);
+                    cx += e->w; total += e->w;
+                } else {
+                    TexEntry* e = textTexture(r.first, f); if (!e) continue;
+                    SDL_FRect d{cx, dyBase, (float)e->w, (float)e->h};
+                    SDL_SetTextureColorMod(e->tex, c.r, c.g, c.b); SDL_SetTextureAlphaMod(e->tex, c.a); SDL_RenderTexture(m_r, e->tex, nullptr, &d);
+                    cx += e->w; total += e->w;
+                }
+            }
+            return total / m_scale;
+        }
+    }
     TexEntry* e = textTexture(shown, f); if (!e) return 0;
-    SDL_FRect d{std::round((x + m_ox) * m_scale), std::round((y + m_oy) * m_scale), (float)e->w, (float)e->h};
+    SDL_FRect d{std::round((x + m_ox) * m_scale), dyBase, (float)e->w, (float)e->h};
     SDL_SetTextureColorMod(e->tex, c.r, c.g, c.b); SDL_SetTextureAlphaMod(e->tex, c.a);
     SDL_RenderTexture(m_r, e->tex, nullptr, &d);
     return e->w / m_scale;
@@ -213,13 +274,13 @@ float Painter::textCenter(float cx, float y, const std::string& s, Font f, Color
 
 float Painter::spacedWidth(const std::string& s, Font f, float em) {
     float w = 0; size_t n = 0;
-    for (size_t i = 0; i < s.size(); i = utf8Next(s, i), ++n) w += textWidth(s.substr(i, utf8Next(s, i) - i), f);
+    for (size_t i = 0; i < s.size(); i = clusterNext(s, i), ++n) w += textWidth(s.substr(i, clusterNext(s, i) - i), f);
     return n ? w + (n - 1) * em * f.size : 0;
 }
 float Painter::spaced(float x, float y, const std::string& s, Font f, Color c, float em) {
     const float gap = em * f.size; float cx = x;
-    for (size_t i = 0; i < s.size(); i = utf8Next(s, i)) {
-        const std::string g = s.substr(i, utf8Next(s, i) - i);
+    for (size_t i = 0; i < s.size(); i = clusterNext(s, i)) {
+        const std::string g = s.substr(i, clusterNext(s, i) - i);
         if (g != " ") text(cx, y, g, f, c);
         cx += textWidth(g, f) + gap;
     }
@@ -251,7 +312,8 @@ std::vector<std::string> Painter::wrap(const std::string& s, Font f, float maxW,
             size_t cut = fit;
             const size_t sp = rest.rfind(' ', fit);              // prefer breaking at a space
             if (sp != std::string::npos && sp > 0) cut = sp;
-            else if (cut == 0) cut = utf8Next(rest, 0);
+            else if (cut == 0) cut = clusterNext(rest, 0);
+            else if (cut < rest.size()) { const size_t b = clusterPrev(rest, cut); const size_t e = emojiLen(rest, b); if (e && b < cut && cut < b + e) cut = b > 0 ? b : b + e; }
             std::string line = rest.substr(0, cut);
             while (!line.empty() && line.back() == ' ') line.pop_back();
             out.push_back(line);
@@ -275,7 +337,7 @@ size_t Painter::caretIndexAt(const std::string& s, Font f, float xOffset) {
     if (xOffset <= 0 || s.empty()) return 0;
     size_t best = s.size(); float prev = 0;
     for (size_t i = 0; i < s.size();) {
-        const size_t n = utf8Next(s, i); const float w = textWidth(s.substr(0, n), f);
+        const size_t n = clusterNext(s, i); const float w = textWidth(s.substr(0, n), f);
         if (xOffset < (prev + w) * 0.5f) { best = i; break; }
         if (xOffset < w) { best = n; break; }
         prev = w; i = n; best = s.size();

@@ -31,6 +31,11 @@ public:
     bool append(const std::string& folder, const std::string& flags, const std::string& data);
     bool create(const std::string& folder);
     bool noop();
+    // IMAP IDLE (RFC 2177): the server pushes "* n EXISTS" and friends the moment the selected folder changes.
+    bool idleBegin();                                                            // sends IDLE and waits for the "+" continuation
+    int  idleWait(int sliceMs);                                                  // 1 = the folder changed, 0 = nothing within sliceMs, -1 = connection lost
+    bool idleEnd();                                                              // DONE, then reads up to the tagged OK
+
     bool hasCap(const std::string& c) const;
     bool connected() const { return m_c.isOpen(); }
     void close() { m_c.close(); }
@@ -43,7 +48,7 @@ private:
     bool fail(const std::string& m) { m_err = m; return false; }
     static std::string quote(const std::string& s);
 
-    net::Conn m_c; std::string m_err, m_caps; int m_tag = 0;
+    net::Conn m_c; std::string m_err, m_caps, m_idleTag; int m_tag = 0;
 };
 
 } // namespace om::imap

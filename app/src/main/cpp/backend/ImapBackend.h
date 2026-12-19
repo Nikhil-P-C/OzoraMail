@@ -26,7 +26,11 @@ struct MailConfig {
     std::string displayName, caFile;                                       // caFile: extra trusted CA (tests / private CA)
     std::vector<MailboxCfg> boxes;                                         // [0] is the personal mailbox
     int maxPerFolder = 150;                                                // newest N messages cached per folder
-    int pollSeconds = 30;
+    int pollSeconds = 10;
+    bool watchOnly = false;                                                // background watcher: Inbox only, no folder creation, no UI
+    std::string watchState;                                                // file that remembers the Inbox watermark across restarts (watcher only)
+    bool useIdle = true;                                                   // push through IMAP IDLE when the server offers it; polling is the fallback
+    bool notify = true;                                                    // in-app banner + system notification for new mail (and, on Android, the background service)
 };
 
 class ImapBackend : public MailBackend {
@@ -54,6 +58,8 @@ public:
     bool attachmentData(const Id& id, int index, std::string& name, std::string& data) const override;
     std::string status() const override;
     std::string takeNotice() override;
+    std::vector<Arrival> takeArrivals() override;
+    void setArrivalHook(std::function<bool(const std::vector<Arrival>&)> h) override;
 
 private:
     struct Entry { Thread t; uint32_t uid = 0, uidValidity = 0; int pending = 0; bool bodyLoaded = false; mutable bool bodyRequested = false; std::string messageId; std::vector<std::string> blobs; };
@@ -67,9 +73,11 @@ private:
     void loop(Session& s);
     bool ensure(Session& s);
     bool syncFolder(Session& s, Folder f, bool force);
-    bool syncAll(Session& s, bool force);
+    bool syncAll(Session& s, bool force, bool inboxOnly = false);
+    bool idleCycle(Session& s);
     void runJob(Session& s, Job& j);
     void note(const std::string& m);
+    void saveWatchState();
     Entry* findLocked(const Id& id);
 
     MailConfig m_cfg;
@@ -77,6 +85,9 @@ private:
     std::map<Id, Entry> m_entries;
     std::vector<std::unique_ptr<Session>> m_sessions;
     std::deque<std::string> m_notices;
+    std::deque<Arrival> m_arrivals;
+    std::mutex m_wsMu;
+    std::function<bool(const std::vector<Arrival>&)> m_hook;      // guarded by m_mu
     std::atomic<uint64_t> m_rev{1};
     std::atomic<int> m_busy{0}, m_offline{0};
 };

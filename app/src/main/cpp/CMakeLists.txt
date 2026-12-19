@@ -59,11 +59,11 @@ add_subdirectory(${OZORA_FRAMEWORK_DIR} ${CMAKE_CURRENT_BINARY_DIR}/fw)
 
 set(OZORAMAIL_SOURCES
     main.cpp MailApp.cpp
-    core/Time.cpp core/Store.cpp core/Files.cpp
+    core/Time.cpp core/Store.cpp core/Files.cpp platform/Notify.cpp core/Watcher.cpp
     net/Conn.cpp mail/Mime.cpp mail/Imap.cpp mail/Smtp.cpp
     backend/MockBackend.cpp backend/ImapBackend.cpp
     ui/Painter.cpp ui/Look.cpp ui/Gui.cpp ui/TextEdit.cpp
-    screens/Toast.cpp screens/MailboxState.cpp screens/ThreadState.cpp screens/ComposeState.cpp screens/LoginState.cpp screens/AccountsState.cpp)
+    screens/Toast.cpp screens/Banner.cpp screens/MailboxState.cpp screens/ThreadState.cpp screens/ComposeState.cpp screens/LoginState.cpp screens/AccountsState.cpp)
 
 if(ANDROID)
     add_library(main SHARED ${OZORAMAIL_SOURCES})      # SDLActivity loads libmain.so

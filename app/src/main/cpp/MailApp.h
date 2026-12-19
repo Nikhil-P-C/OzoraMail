@@ -1,6 +1,7 @@
 // MailApp.h - the application object (fw::App subclass). Owns the shared services every screen uses: the painter, the
 // menu look, the backend, and the navigation helpers.
 #pragma once
+#include <atomic>
 #include <functional>
 #include <memory>
 #include "backend/ImapBackend.h"
@@ -13,6 +14,7 @@
 namespace om {
 
 class Toast;
+class Banner;
 struct DevScript;
 
 struct AppOptions {
@@ -47,6 +49,7 @@ public:
 
     // ---- navigation ----
     void openThread(const Id& id, Folder from);
+    void openMail(const Arrival& a);                          // jump to a message that just arrived (banner tap)
     void compose(Draft init);
     void reply(const Id& threadId);
     void back();
@@ -56,6 +59,7 @@ public:
     void signedOut();                                         // forget the accounts and show the login screen
     // Ask the server for news now. `reconnect` drops the connection first (use after the app was in the background).
     void refresh(bool reconnect = false, bool announce = false);
+    void setNotify(bool on);                                  // new-mail banner / notification / background service on or off (saved)
     void addGroup();                                          // sign in to one more (group) mailbox
     void openAccounts();                                      // add a group mailbox / sign out                                              // Esc / Android back on the root screen: send the app to the background
 
@@ -76,6 +80,9 @@ protected:
 
 private:
     Toast* m_toast = nullptr;
+    Banner* m_banner = nullptr;
+    std::atomic<bool> m_notify{true};
+    void attachBackend();                                     // arrival hook + background service for the current backend
     std::unique_ptr<DevScript> m_script;
     float m_sinceStart = 0;
     MailConfig m_cfg;

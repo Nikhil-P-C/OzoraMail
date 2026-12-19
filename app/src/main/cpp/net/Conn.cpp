@@ -85,6 +85,11 @@ Conn::Conn() : m(new Impl) {}
 Conn::~Conn() { close(); }
 const std::string& Conn::lastError() const { return m->err; }
 bool Conn::isOpen() const { return m->opened; }
+void Conn::setReadTimeout(int ms) {
+    m->opts.timeoutMs = ms;
+    if (m->sslInit) mbedtls_ssl_conf_read_timeout(&m->conf, (uint32_t)ms);
+}
+bool Conn::timedOut() const { return m->err == "timed out"; }
 
 bool Conn::open(const std::string& host, int port, bool implicitTls, const Opts& o, std::string& err) {
     close();
@@ -116,6 +121,7 @@ bool Conn::write(const std::string& data) {
 }
 
 bool Conn::readLine(std::string& out) {
+    m->err.clear();
     for (;;) {
         const size_t nl = m->buf.find('\n');
         if (nl != std::string::npos) {

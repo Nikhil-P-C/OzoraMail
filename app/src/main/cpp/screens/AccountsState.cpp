@@ -3,7 +3,7 @@
 
 namespace om {
 
-enum : uint32_t { K_BACK = 1, K_ACT, K_ADD };
+enum : uint32_t { K_BACK = 1, K_ACT, K_ADD, K_NOTIFY };
 
 AccountsState::AccountsState(MailApp& a) : Screen(a) { Name = "accounts"; }
 
@@ -27,6 +27,7 @@ void AccountsState::tick(float dt) {
         switch (kindOf(ev.id)) {
             case K_BACK: app.popState(); return;
             case K_ADD: app.addGroup(); return;
+            case K_NOTIFY: app.setNotify(!app.mailConfig().notify); break;
             case K_ACT: act((int)indexOf(ev.id)); return;
         }
     }
@@ -38,7 +39,7 @@ void AccountsState::draw(Painter& p) {
     float y = v.safeT + 28;
     L.title(p, cx, y, "ACCOUNTS", font::huge);
     y += p.lineHeight(font::huge) + 6;
-    p.spacedCenter(cx, y, "PERSONAL + GROUP MAILBOXES ARE ALL SIGNED IN AT ONCE", font::tiny, L.D(1), 0.12f);
+    p.spacedCenter(cx, y, "ALL MAILBOXES ARE SIGNED IN AT ONCE", font::tiny, L.D(1), 0.12f);
     y += p.lineHeight(font::tiny) + 22;
 
     const MailConfig& c = app.mailConfig();
@@ -55,6 +56,25 @@ void AccountsState::draw(Painter& p) {
         p.strokeRect(bb, armed ? withAlpha(L.warn, 1.0f) : (hot ? L.A(1) : L.A(0.5f)));
         p.spacedCenter(bb.x + bw / 2, bb.y + (bh - p.lineHeight(font::tiny)) / 2, label, font::tiny, armed ? L.warn : L.accent, 0.15f);
         p.text(r.x + 14, r.y + 36, b.email, font::row, L.accent, r.w - 28 - bw - 12);
+        y += r.h + 10;
+    }
+    {   // new-mail notifications: the in-app banner, the system notification and (Android) the background service
+        const bool on = c.notify;
+        const Rect r{colX, y, colW, 76}; L.panel(p, r, 0.3f, 0.6f);
+        p.spaced(r.x + 14, r.y + 12, "NEW MAIL NOTIFICATIONS", font::tiny, L.hot, 0.18f);
+        const float bw = 96, bh = 34; const Rect bb{r.x + r.w - 14 - bw, r.y + (r.h - bh) / 2, bw, bh};
+        const UiId id = mk(K_NOTIFY); gui.region(id, bb);
+        const bool hot = gui.hovered(id) || gui.pressed(id);
+        p.fillRect(bb, on ? L.C(hot ? 0.45f : 0.3f) : Color{0, 0, 0, 150});
+        p.strokeRect(bb, on || hot ? L.A(1) : L.A(0.5f));
+        p.spacedCenter(bb.x + bw / 2, bb.y + (bh - p.lineHeight(font::tiny)) / 2, on ? "ON" : "OFF", font::tiny, on ? L.accent : L.D(1), 0.2f);
+#ifdef __ANDROID__
+        const char* note = "BANNER IN THE APP, A NOTIFICATION WHEN IT IS IN THE BACKGROUND. KEEPS THE APP RUNNING (STATUS NOTIFICATION).";
+#else
+        const char* note = "A BANNER DROPS IN WHEN NEW MAIL ARRIVES.";
+#endif
+        float ny = r.y + 36;
+        for (const std::string& ln : p.wrap(note, font::tiny, r.w - 28 - bw - 12, 2)) { p.text(r.x + 14, ny, ln, font::tiny, L.D(1)); ny += p.lineHeight(font::tiny) + 1; }
         y += r.h + 10;
     }
     if (m_armed == 0 && m_armLeft > 0) {

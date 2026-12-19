@@ -7,6 +7,7 @@
 namespace om::store {
 
 bool load(MailConfig& cfg);            // false when nothing is saved yet
+bool loadFrom(const std::string& path, MailConfig& cfg);   // same, from an explicit file (the Android background watcher has no SDL pref path)
 bool save(const MailConfig& cfg);
 void clear();
 std::string slug(const std::string& name);   // "Studio Team" -> "studio-team" (scope id of a group mailbox)

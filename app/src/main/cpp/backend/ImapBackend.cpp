@@ -15,6 +15,8 @@ struct ImapBackend::Session {
     std::atomic<bool> reconnect{false}, force{false};      // set by refresh(): drop the connection / re-read everything on the next pass
     std::map<Folder, std::pair<uint32_t, uint32_t>> sig;   // (uidNext, exists) of each folder at the last full sync: unchanged = nothing to fetch
     int cycle = 0; std::string err;
+    bool noIdle = false;                                    // this connection cannot IDLE (refused / failed): poll instead
+    uint32_t inHi = 0, inVal = 0; bool inBase = false;     // Inbox watermark: UIDs above it that arrive unread are "new mail"
 };
 
 static const Folder SYNCED[4] = {Folder::Inbox, Folder::Archive, Folder::Spam, Folder::Sent};
@@ -22,9 +24,15 @@ static const Folder SYNCED[4] = {Folder::Inbox, Folder::Archive, Folder::Spam, F
 ImapBackend::ImapBackend(MailConfig cfg) : m_cfg(std::move(cfg)) {
     for (const MailboxCfg& b : m_cfg.boxes) {
         auto s = std::make_unique<Session>(); s->cfg = b;
-        Session* raw = s.get(); m_sessions.push_back(std::move(s));
-        raw->th = std::thread([this, raw] { loop(*raw); });
+        if (!m_cfg.watchState.empty()) {                                           // watcher: resume from the watermark of the last run
+            size_t n = 0; if (char* d = (char*)SDL_LoadFile(m_cfg.watchState.c_str(), &n)) {
+                for (const std::string& line : split(std::string(d, n), '\n')) { const auto f = split(line, '\t');
+                    if (f.size() >= 3 && f[0] == b.scope) { s->inVal = (uint32_t)std::strtoul(f[1].c_str(), nullptr, 10); s->inHi = (uint32_t)std::strtoul(f[2].c_str(), nullptr, 10); s->inBase = s->inHi > 0; } }
+                SDL_free(d); }
+        }
+        m_sessions.push_back(std::move(s));
     }
+    for (auto& s : m_sessions) { Session* raw = s.get(); raw->th = std::thread([this, raw] { loop(*raw); }); }   // start only once the list is complete
 }
 ImapBackend::~ImapBackend() {
     for (auto& s : m_sessions) { { std::lock_guard<std::mutex> l(s->qmu); s->stop = true; } s->cv.notify_all(); }
@@ -190,10 +198,11 @@ bool ImapBackend::ensure(Session& s) {
     const Want wants[] = {{Folder::Archive, "\\archive", {"archive", "archives"}, "Archive"}, {Folder::Spam, "\\junk", {"junk", "spam", "junk e-mail"}, "Junk"}, {Folder::Sent, "\\sent", {"sent", "sent items", "sent mail"}, "Sent"}};
     for (const Want& w : wants) {
         std::string n = find(w.attr, w.alt);
+        if (n.empty() && m_cfg.watchOnly) continue;                                // the watcher only needs the Inbox
         if (n.empty()) { if (!s.cl.create(w.make)) { note(std::string("CANNOT CREATE FOLDER ") + w.make + ": " + s.cl.error()); return false; } n = w.make; }
         s.names[w.f] = n;
     }
-    s.online = true; if (s.reportedOffline) { s.reportedOffline = false; --m_offline; }
+    s.online = true; s.noIdle = false; if (s.reportedOffline) { s.reportedOffline = false; --m_offline; }
     return true;
 }
 
@@ -223,7 +232,7 @@ bool ImapBackend::syncFolder(Session& s, Folder f, bool force) {
     if (!fresh.empty() && !s.cl.fetchHeaders(fresh, got)) { s.err = s.cl.error(); return false; }
     if (!s.cl.fetchFlags(flags)) { s.err = s.cl.error(); return false; }
 
-    std::lock_guard<std::mutex> l(m_mu);
+    std::unique_lock<std::mutex> l(m_mu);
     for (const imap::Msg& m : got) {
         const mime::Headers h = mime::parseHeaders(m.header);
         std::string mid = h.get("message-id");
@@ -261,14 +270,42 @@ bool ImapBackend::syncFolder(Session& s, Folder f, bool force) {
     }
     s.sig[f] = sig;
     ++m_rev;
+    std::vector<Arrival> arrived;
+    if (f == Folder::Inbox) {                                                           // new mail = unread, unseen UID above the watermark
+        const bool reset = !s.inBase || s.inVal != info.uidValidity;                    // first pass / UIDVALIDITY change: just learn the baseline
+        if (!reset) for (const imap::Msg& m : got) {
+            if (m.uid <= s.inHi || m.seen) continue;
+            for (auto& kv : m_entries) if (kv.second.uid == m.uid && kv.second.t.s.scope == s.cfg.scope && kv.second.t.s.folder == f) {
+                const ThreadSummary& t = kv.second.t.s;
+                arrived.push_back(Arrival{s.cfg.scope, t.id, s.cfg.scope.empty() ? "PERSONAL" : s.cfg.name, t.lastFrom.display(), t.subject}); break; }
+        }
+        if (!uids.empty()) s.inHi = std::max(s.inHi, uids.back());
+        s.inVal = info.uidValidity; s.inBase = true;
+        if (!m_cfg.watchState.empty()) saveWatchState();
+    }
+    l.unlock();
+    if (!arrived.empty()) {
+        std::function<bool(const std::vector<Arrival>&)> hook; { std::lock_guard<std::mutex> g(m_mu); hook = m_hook; }
+        const bool handled = hook && hook(arrived);
+        if (!handled) { std::lock_guard<std::mutex> g(m_mu); for (auto& a : arrived) m_arrivals.push_back(a); while (m_arrivals.size() > 20) m_arrivals.pop_front(); }
+    }
     return true;
 }
+void ImapBackend::saveWatchState() {
+    std::lock_guard<std::mutex> g(m_wsMu); std::string t;
+    for (auto& s : m_sessions) t += s->cfg.scope + "\t" + std::to_string(s->inVal) + "\t" + std::to_string(s->inHi) + "\n";
+    SDL_SaveFile(m_cfg.watchState.c_str(), t.data(), t.size());
+}
+std::vector<Arrival> ImapBackend::takeArrivals() {
+    std::lock_guard<std::mutex> l(m_mu); std::vector<Arrival> v(m_arrivals.begin(), m_arrivals.end()); m_arrivals.clear(); return v;
+}
+void ImapBackend::setArrivalHook(std::function<bool(const std::vector<Arrival>&)> h) { std::lock_guard<std::mutex> l(m_mu); m_hook = std::move(h); }
 
-bool ImapBackend::syncAll(Session& s, bool force) {
+bool ImapBackend::syncAll(Session& s, bool force, bool inboxOnly) {
     ++s.cycle;
     for (int attempt = 0; attempt < 2; ++attempt) {
         bool ok = true;
-        for (Folder f : SYNCED) if (!syncFolder(s, f, force)) { ok = false; break; }
+        for (int i = 0; i < (m_cfg.watchOnly || inboxOnly ? 1 : 4); ++i) if (!syncFolder(s, SYNCED[i], force)) { ok = false; break; }
         if (ok) return true;
         s.cl.close(); s.online = false;                                   // dead or confused connection: start over once
         if (attempt == 0 && ensure(s)) { force = true; continue; }
@@ -310,13 +347,39 @@ void ImapBackend::runJob(Session& s, Job& j) {
     }
 }
 
+// Push: sit in IDLE on the Inbox. The server answers the moment a message arrives, is removed or changes, so new mail shows up in
+// about a second and nothing is polled. The wait is cut into 1 s slices so the worker still notices a queued action, a refresh
+// or shutdown quickly; every ~8 minutes it re-issues IDLE (servers and NATs drop silent connections). Returns false when the
+// connection is gone (the loop reconnects); an IDLE the server refuses just turns push off for this connection.
+bool ImapBackend::idleCycle(Session& s) {
+    imap::SelectInfo info;
+    if (!s.cl.select("INBOX", info)) { s.cl.close(); s.online = false; return false; }
+    if (!s.cl.idleBegin()) { if (!s.cl.connected()) { s.online = false; return false; } s.noIdle = true; return false; }
+    const auto t0 = std::chrono::steady_clock::now();
+    bool change = false, dead = false;
+    for (;;) {
+        { std::lock_guard<std::mutex> l(s.qmu); if (s.stop || !s.q.empty() || s.reconnect) break; }
+        const int r = s.cl.idleWait(1000);
+        if (r < 0) { dead = true; break; }
+        if (r > 0) { change = true; break; }
+        if (std::chrono::steady_clock::now() - t0 > std::chrono::minutes(8)) break;
+    }
+    if (dead || !s.cl.idleEnd()) { s.cl.close(); s.online = false; return false; }
+    if (change) syncAll(s, true, true);                                                // only the Inbox changed: fetch just that
+    return true;
+}
+
 void ImapBackend::loop(Session& s) {
     bool first = true;
     for (;;) {
-        Job j; bool have = false;
+        Job j; bool have = false; bool pushed = false;
+        if (!first && m_cfg.useIdle && !s.noIdle && s.online && s.cl.connected() && s.cl.hasCap("IDLE")) {
+            bool quiet; { std::lock_guard<std::mutex> l(s.qmu); quiet = !s.stop && s.q.empty() && !s.reconnect; }
+            if (quiet) pushed = idleCycle(s);                    // returns on a change, a queued job, a refresh, shutdown or the 8 min renewal
+        }
         {
             std::unique_lock<std::mutex> l(s.qmu);
-            if (!s.stop && s.q.empty() && !first) s.cv.wait_for(l, std::chrono::seconds(s.online ? m_cfg.pollSeconds : 12), [&] { return s.stop || !s.q.empty(); });
+            if (!s.stop && s.q.empty() && !first && !pushed) s.cv.wait_for(l, std::chrono::seconds(s.online ? m_cfg.pollSeconds : 12), [&] { return s.stop || !s.q.empty(); });
             if (s.stop) break;
             if (!s.q.empty() && !first) { j = std::move(s.q.front()); s.q.pop_front(); have = true; }
         }

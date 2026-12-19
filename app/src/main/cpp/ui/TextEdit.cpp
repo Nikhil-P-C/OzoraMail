@@ -48,19 +48,19 @@ bool TextEdit::handleKey(const SDL_Event& e) {
     switch (k) {
         case SDLK_BACKSPACE:
             if (m_caret != m_anchor) { pushUndo(true); deleteSelection(); }
-            else if (m_caret > 0) { pushUndo(); size_t to = ctrl ? wordLeft(m_caret) : utf8Prev(m_text, m_caret); std::string t = m_text; t.erase(to, m_caret - to); edit(t, to); }
+            else if (m_caret > 0) { pushUndo(); size_t to = ctrl ? wordLeft(m_caret) : clusterPrev(m_text, m_caret); std::string t = m_text; t.erase(to, m_caret - to); edit(t, to); }
             return true;
         case SDLK_DELETE:
             if (m_caret != m_anchor) { pushUndo(true); deleteSelection(); }
-            else if (m_caret < m_text.size()) { pushUndo(); size_t to = ctrl ? wordRight(m_caret) : utf8Next(m_text, m_caret); std::string t = m_text; t.erase(m_caret, to - m_caret); edit(t, m_caret); }
+            else if (m_caret < m_text.size()) { pushUndo(); size_t to = ctrl ? wordRight(m_caret) : clusterNext(m_text, m_caret); std::string t = m_text; t.erase(m_caret, to - m_caret); edit(t, m_caret); }
             return true;
         case SDLK_LEFT:
             if (!shift && m_caret != m_anchor) moveCaret(std::min(m_caret, m_anchor), false);
-            else moveCaret(ctrl ? wordLeft(m_caret) : utf8Prev(m_text, m_caret), shift);
+            else moveCaret(ctrl ? wordLeft(m_caret) : clusterPrev(m_text, m_caret), shift);
             m_preferredX = -1; return true;
         case SDLK_RIGHT:
             if (!shift && m_caret != m_anchor) moveCaret(std::max(m_caret, m_anchor), false);
-            else moveCaret(ctrl ? wordRight(m_caret) : utf8Next(m_text, m_caret), shift);
+            else moveCaret(ctrl ? wordRight(m_caret) : clusterNext(m_text, m_caret), shift);
             m_preferredX = -1; return true;
         case SDLK_UP: case SDLK_DOWN: {
             if (!multiline || !m_p || m_lines.empty()) return k == SDLK_UP || k == SDLK_DOWN ? false : true;

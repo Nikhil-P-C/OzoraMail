@@ -25,6 +25,8 @@ public:
     bool readLine(std::string& out);                       // one line without its CRLF; false on EOF / timeout / error
     bool readBytes(size_t n, std::string& out);
     bool isOpen() const;
+    void setReadTimeout(int ms);                           // per read from now on (IDLE waits in short slices)
+    bool timedOut() const;                                 // the last failed read was only a timeout: the connection is fine
     void close();
     const std::string& lastError() const;
 

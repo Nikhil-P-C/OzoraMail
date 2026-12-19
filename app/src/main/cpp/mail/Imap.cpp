@@ -205,4 +205,34 @@ bool Client::create(const std::string& folder) {
 
 bool Client::noop() { Resp r; return exec("NOOP", r); }
 
+bool Client::idleBegin() {
+    m_idleTag = "A" + std::to_string(++m_tag);
+    m_c.setReadTimeout(15000);
+    if (!m_c.write(m_idleTag + " IDLE\r\n")) return fail("write failed: " + m_c.lastError());
+    std::string line;
+    for (;;) {
+        if (!m_c.readLine(line)) return fail("IDLE: no answer: " + m_c.lastError());
+        if (!line.empty() && line[0] == '+') return true;                        // "+ idling": the server is now pushing
+        if (startsWith(line, m_idleTag + " ")) return fail("IDLE refused: " + line.substr(m_idleTag.size() + 1));
+    }                                                                            // other untagged lines before the "+" are ignored
+}
+
+int Client::idleWait(int sliceMs) {
+    m_c.setReadTimeout(sliceMs);
+    std::string line;
+    if (!m_c.readLine(line)) { if (m_c.timedOut()) return 0; m_err = "connection lost: " + m_c.lastError(); return -1; }
+    if (startsWith(line, "* ") && (has(line, " EXISTS") || has(line, " EXPUNGE") || has(line, " FETCH") || has(line, " RECENT"))) return 1;
+    return 0;                                                                    // e.g. "* OK Still here" keep-alives
+}
+
+bool Client::idleEnd() {
+    m_c.setReadTimeout(15000);
+    if (!m_c.write("DONE\r\n")) return fail("write failed: " + m_c.lastError());
+    std::string line;
+    for (;;) {
+        if (!m_c.readLine(line)) return fail("IDLE: no completion: " + m_c.lastError());
+        if (startsWith(line, m_idleTag + " ")) { m_c.setReadTimeout(25000); return startsWith(line.substr(m_idleTag.size() + 1), "OK") || fail("IDLE ended badly: " + line); }
+    }
+}
+
 } // namespace om::imap

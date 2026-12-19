@@ -7,9 +7,13 @@
 // from your local cache. Network work happens on your own threads; when anything changes, bump revision() and the UI
 // re-queries on its next frame. Mutations are optimistic: apply them to the cache now, sync later.
 #pragma once
+#include <functional>
 #include "backend/Model.h"
 
 namespace om {
+
+// One message that arrived after the first sync (unread, in an Inbox). Drives the in-app banner and the Android notification.
+struct Arrival { Id scope, id; std::string box, from, subject; };
 
 class MailBackend {
 public:
@@ -46,6 +50,12 @@ public:
     virtual void refresh(bool /*reconnect*/ = false) {}
     virtual std::string status() const { return ""; }          // "" when idle, else "SYNCING" / "OFFLINE" - shown next to the mailbox info line
     virtual std::string takeNotice() { return ""; }            // one pending message for a toast ("SEND FAILED: ..."), or ""
+
+    // New mail since the app started. takeArrivals() is polled by the UI thread (in-app banner). The hook is called on a worker
+    // thread as soon as mail lands; return true when it was handled elsewhere (system notification while in the background),
+    // which keeps it out of the banner queue.
+    virtual std::vector<Arrival> takeArrivals() { return {}; }
+    virtual void setArrivalHook(std::function<bool(const std::vector<Arrival>&)>) {}
 
     // ---- composing ----
     virtual Id send(const Draft& d) = 0;                         // returns the new message id

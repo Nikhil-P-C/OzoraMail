@@ -14,7 +14,7 @@
 
 namespace om {
 
-enum class Face { Pixel, Body };
+enum class Face { Pixel, Body, Emoji };
 struct Font { Face face; float size; };      // size in dp
 
 namespace font {
@@ -77,6 +77,9 @@ private:
     TTF_Font* fontFor(Font f);
     std::string fontKey(Font f) const;
     TexEntry* textTexture(const std::string& s, Font f);
+    bool emojiShaping();                                          // true when the text stack joins flags / ZWJ sequences (HarfBuzz present)
+    std::string emojiRun(const std::string& run);                 // run as the font can draw it (drops tones / joiners when it cannot shape)
+    int m_shaping = -1;
     SDL_Texture* glowTexture();
     void applyClip();
     void quad(const SDL_FPoint& a, const SDL_FPoint& b, const SDL_FPoint& c, const SDL_FPoint& d, SDL_FColor ca, SDL_FColor cb, SDL_FColor cc, SDL_FColor cd);
